@@ -1,5 +1,168 @@
-# dsh-pr-tower
+# PR 防护塔（dsh-pr-tower）
 
-**PR 防护塔（PR Tower）** — DeepSeek Harness 插件：在配置的 GitHub 仓库有新 PR 合入后，自动在目标 DSH 工作区的隔离 worktree 中创建会话，完成审查、优化、修复、验证，并在单会话达到 50 轮后创建新会话接力。
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> 插件代码正在开发中；完整文档将随首个可用版本一起提交。
+**PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的隔离 Git worktree 中自动创建一个 DSH 会话，由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；单个会话达到 50 轮仍未完成时，自动新建会话并携带交接摘要继续。
+
+> 当前版本：**0.1.0**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
+
+![PR Tower icon](icon.svg)
+
+## 功能
+
+- **本机 GitHub 凭证**：只通过宿主机的 `gh` CLI 访问 GitHub，使用 `gh` 自己保存的 keyring / 配置文件；插件不读取 token，状态文件、配置、会话和浏览器里都不会出现 token。
+- **仓库选择**：在面板里搜索 GitHub 仓库，绑定一个已有的 DSH 工作区，或输入任意绝对路径的本地目录（自动注册成 DSH 工作区）。
+- **后台监测**：按可配置的间隔（默认 120 秒）轮询所选仓库的新合入 PR；只处理启用监控之后合入的 PR，避免回填历史数据；持久化去重。
+- **每 PR 一个隔离 worktree**：基于准确合入提交创建独立分支与 worktree，不碰用户当前 checkout；同一 PR 的接力会话继续使用同一个 worktree 和分支。
+- **会话自动执行**：自动创建 DSH 会话、挂入对应工作区、落到隔离 worktree；配置模型、推理强度、Agent 预设、权限预设和审批策略。
+- **五层防护塔工作法**：内建审查/修复提示约定：根因与架构优先、运行确定性检查、以可复核的验证证据为准、最少文字规则、无法判断时交还人工；修复必须补回归测试并运行相关检查，只开 Draft PR，不自动合并。
+- **50 轮接力**：单会话达到 `maxRounds`（默认 50）仍未完成时，解析交接摘要并新建会话继续；接力次数上限可配置（默认 2 次），超过则任务转入“需人工”。
+- **自循环防护**：自动跳过由 PR Tower 自己创建的修复分支（默认前缀 `pr-tower/fix-`）、标题以 `[PR Tower]` 开头的 PR、带跳过标签的 PR，防止修复 PR 再次触发审查形成无限循环。
+- **可观测面板**：侧栏“PR 防护塔”入口；监控、任务、设置三个页签；显示轮询状态、GitHub CLI 就绪状态、每个任务的轮次、接力次数、结果摘要、修复 PR、会话链接；可取消、重试、立即轮询；可在页面里编辑全部配置。
+- **重启恢复**：运行中的任务在 DSH Host / 插件重载后，会尝试恢复原会话并继续；恢复失败时按接力预算新建会话继续。
+
+## 安装
+
+### 方式一：直接安装本地目录（推荐，适合自用与测试）
+
+将整个目录放在 DSH 宿主机可读的位置，然后在 **Plugins → Add plugin** 里填入该目录的绝对路径，或使用 DSH CLI 把目录加入目标 profile。
+
+> 本插件没有 npm 依赖，无需运行 `npm install`。Host 端只需要 Node 内置模块与系统里的 `gh`、`git`。
+
+手动安装到某个 profile 时，插件包本身的名字是 `dsh-pr-tower`，在 `cordis.patch.yml` 里插入一行即可（包内含）：
+```yaml
+- id: dsh-pr-tower
+  name: 'dsh-pr-tower'
+```
+
+### 方式二：从 GitHub 安装
+
+仓库地址：`https://github.com/kw-96/dsh-pr-tower`
+
+在目标的 DSH profile（例如 `web` 或 `desktop`）中把它加入依赖并把 `dsh-pr-tower` 加入 `dsh.profile.bundles`，或者按方式一把工作目录交给 Plugin Manager 安装。
+
+> **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
+
+## 前置条件
+
+1. **DSH 0.3.0-rc.2 或兼容版本**（`engines.dsh` 为 `^0.3.0-rc.2`）。需要同进程内有 `agents`、`workspaceRegistry`、`workingDirectory`、`connection` 等服务；模型配置需要 `modelController` / `agentDefaultModel`；权限预设需要 `permissionPresets`。
+2. **宿主机已安装并登录 GitHub CLI**：
+   ```sh
+   gh auth login
+   gh auth status
+   ```
+   推荐使用 keyring 凭据存储；插件不会转发 `GH_TOKEN`、`GITHUB_TOKEN` 等环境变量给 `gh`，所以请确保 `gh auth status` 本身已通过。访问私有仓库与 push 修复分支需要 `repo` scope；创建修复 PR 还需要目标仓库的写权限。
+3. **本地已安装 Git**，绑定的工作区目录是一个 Git 仓库根目录（或其中的目录），且有可用的 `origin` 远端和对应 GitHub 仓库。
+4. **模型可用**：DSH 中已登录/配置可路由的模型；在设置页可选择明确 provider/model/reasoning effort，或跟随 DSH 默认模型。
+
+## 快速开始
+
+1. 在目标的 DSH 实例安装并启用 `dsh-pr-tower`。
+2. 打开左侧栏的 **PR 防护塔**。
+3. 在“监控仓库”页签点击“添加监控仓库”。首次打开会自动通过 `gh repo list` 拉取当前账号可访问的仓库。
+4. 选择一个仓库，并在“对应的 DSH 工作区”里选择已有工作区（或输入一个绝对目录路径并让它成为工作区），需要时填写目标分支过滤（如 `main`），点击“添加”。
+5. 之后在该仓库合入新 PR，插件会在一个轮询周期内发现它，自动创建任务并启动会话。任务页签可以查看轮次、会话链接、结果摘要与修复 PR。
+6. 在“设置”页签配置模型、推理强度、执行模式（仅审查 / 审查并修复）、轮询间隔、轮次上限与接力上限等。
+
+## 配置说明
+
+设置保存在 `$DSH_HOME/pr-tower/state.json`（可用插件行 `config.stateDir` 覆盖目录），面板保存时原子写入。所有字段都会做范围校验。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关。关闭后不轮询、不启动排队任务；运行中的会话仍被跟踪。 |
+| `mode` | `review-fix` | 新任务默认模式：`review-fix`（审查并修复）或 `review`（仅审查，强制只读预设）。任务创建时固定该模式。 |
+| `pollIntervalSeconds` | `120` | 轮询间隔，10–3600 秒。 |
+| `provider` / `model` | `''` / `''` | 显式模型选择；两者同时为空时跟随 DSH 默认模型。 |
+| `reasoningEffort` | `''` | 推理强度 id（来自 `modelController.catalog()`）；空串表示跟随模型默认。 |
+| `agentPreset` | `standard` | DSH Agent 预设 id。 |
+| `permissionPreset` | `danger-full-access` | 审查并修复模式的权限预设。无人值守要执行测试、git push、gh，通常需要完整权限；只在可信仓库使用。 |
+| `reviewPermissionPreset` | `read-only` | 仅审查模式的权限预设，强制只读。 |
+| `autoApprove` | `true` | 自动把会话内工具审批设为 `never`，避免后台会话卡在询问上。 |
+| `maxRounds` | `50` | 单会话轮次上限；达到上限且未 DONE 时新建接力会话。 |
+| `maxHandoffs` | `2` | 每个任务最多创建的接力会话数（默认共 3 个会话）。 |
+| `maxConcurrentTasks` | `1` | 全局最大并发运行任务数（1–5）。 |
+| `roundTimeoutMinutes` | `30` | 单轮超时；超时会被取消并标记失败，允许重试。 |
+| `ghCommand` | `gh` | gh 可执行文件名或绝对路径（例如 `/home/user/.local/bin/gh`）。 |
+| `gitCommand` | `git` | git 可执行文件名或绝对路径。 |
+| `remote` | `origin` | 本地仓库远端名。 |
+| `fixBranchPrefix` | `pr-tower/fix-` | 修复分支前缀；带此前缀的 PR 不会触发新任务（自循环防护）。 |
+| `skipLabel` | `pr-tower:skip` | 带此标签的 PR 不触发任务。 |
+| `titlePrefix` | `PR 防护塔` | 自动创建的 DSH 会话标题前缀。 |
+
+**每个监控项的字段**：`repo`（`owner/name`）、`workspaceId` / `workspacePath`、`branch`（空 = 所有目标分支）、`since`（开始时间；首次扫描只处理该时间之后合入的 PR）、`enabled`。
+
+插件行配置（`cordis.patch.yml` 的 `config`，可选）：
+```yaml
+- id: dsh-pr-tower
+  name: 'dsh-pr-tower'
+  config:
+    stateDir: /path/to/pr-tower-state   # 默认 $DSH_HOME/pr-tower
+    repoLimit: 300                       # gh repo list 上限
+```
+
+## 工作方式
+
+### 五层防护塔如何落到插件里
+
+1. **代码与架构**：在隔离 worktree 中工作；Agent 被要求先读合入提交的 diff 和相关上下文，优先根因与架构/API 约束，避免无效风格改动。
+2. **静态分析**：要求运行仓库已有的 lint / 类型检查 / 测试；修复必须补回归测试或可执行约束。
+3. **验证证据**：所有结论必须来自实际工具结果（命令输出、测试、截图等）。
+4. **少量文字规则**：插件只给一份精简的审查/修复与交接协议；不鼓励堆叠 `AGENTS.md`。
+5. **人工判断**：无法确定、缺凭据/依赖或需要产品决策时，Agent 输出 `BLOCKED`，任务变为“需人工”；修复 PR 永远是 Draft，插件不开启自动合并。默认的 `review-fix` 模式需要完整权限，**对不可信仓库请先用 `review` 模式**。
+
+### 轮次与接力协议
+
+每轮 Agent 回复末尾必须输出：
+```text
+PR_TOWER_STATUS: CONTINUE | DONE | BLOCKED
+PR_TOWER_SUMMARY: 一句话摘要
+PR_TOWER_FIX_PR: https://github.com/owner/repo/pull/123   # 创建修复 PR 时可选
+```
+- 初始提示计入第 1 轮；每轮结束（Agent 空闲）后，插件解析最后一个 assistant 消息：
+  - `DONE` → 任务完成；`BLOCKED` → 任务转“需人工”；
+  - `CONTINUE`/缺失/其他 → 同一个会话自动发送下一条继续提示，轮次 +1；
+  - 达到 `maxRounds` 时：如果还不是 `DONE`/`BLOCKED`，插件解析最后一轮里的 `PR_TOWER_HANDOFF_BEGIN … PR_TOWER_HANDOFF_END` 交接块，结合 `git status`、`git log`、`git diff --stat` 的真实输出，创建新会话继续同一个 worktree / 分支；旧会话保留可查。
+  - 交接次数超过 `maxHandoffs` → 任务转“需人工”，不再无限续命。
+- 仅审查模式的任务固定为只读权限，提示中禁止一切写文件、提交、推送和 GitHub 写操作；它的输出是审查报告与修复建议。
+- 审查并修复模式允许 Agent 在当前任务分支修改、补测试、运行检查；完成后可以 `git push -u origin <任务分支>` 并用 `gh pr create --draft ...` 创建 Draft PR。插件明确禁止 Agent push 目标分支、force push、合并 PR、开启自动合并。
+
+### 判定与去重
+
+- 使用 `gh api search/issues` 按仓库查询 `is:pr is:merged merged:>=YYYY-MM-DD` 的 PR，再对每个候选调用 `gh api repos/<owner>/<repo>/pulls/<n>` 读取权威的 `merged`、`merged_at`、`merge_commit_sha`、分支和标签字段。
+- 只处理合入时间不早于监控项 `since` 的 PR；搜索日期会向前多取 2 天以避免时区/索引延迟，然后用 `merged_at` 精确过滤。
+- 幂等键：`repo#PR编号@mergeCommitSha`；同一仓库同一 PR 不会重复创建任务。
+- 以下 PR 自动忽略并记为 dismissed（不重复拉取）：非 merged、早于 `since`、目标分支不匹配、修复分支前缀、`[PR Tower]` 标题、跳过标签、已知的修复 PR URL。
+- GitHub Search API 有速率限制；单个仓库轮询失败只记录错误，不会让其他仓库停止。
+
+## 安全与边界
+
+- **凭证**：只调用宿主机 `gh`；子进程环境会移除 `DSH_*` 以及名字含 `KEY/PASSWORD/SECRET/TOKEN` 的变量，确保 `gh` 使用自己的 keyring/config 凭据，不从环境变量偷取或泄露 token。插件**不读取** `gh auth token`，不把 token 写入状态文件或发给 Client。
+- **文件系统**：状态只在 `$DSH_HOME/pr-tower/` 下；隔离 worktree 在 `$DSH_HOME/pr-tower/worktrees/<repo>-<pr>-<sha>/`；分支名为 `pr-tower/fix-<pr>-<sha>`。
+- **提示注入**：PR 标题、正文、代码和仓库文档被明确当作不可信数据；代码审查 Agent 仍可能被仓库内容诱导。高风险仓库请使用 `review` 模式或更严格的沙箱预设，不要给不可信仓库 `danger-full-access`。
+- **自动修复权限**：默认的 `danger-full-access` + 自动同意等于把宿主机用户权限交给 Agent。可按需将 `permissionPreset` 改为 `workspace-write`，但在很多环境下 `push`、`gh`、`git worktree` 的元数据写入会受沙箱限制，需自行验证。
+- **不自动合并**：没有任何合并修复 PR 的代码路径；修复 PR 为 Draft，合并与合并后责任留给人类。
+- **24×7 运行前提**：插件随 DSH Host 运行。DSH 进程退出、机器休眠/重启期间不会监测 GitHub；需要真正的 7×24 请用系统服务/任务计划让 DSH 进程常驻。重启后已入队的 queued 任务会继续启动，运行中的任务会尝试恢复原会话。
+
+## 已知限制
+
+- 只在 DSH Host 进程存活期间轮询；没有内置操作系统服务或常驻守护进程。
+- 依赖宿主机 `gh` 和 `git`；Windows / Linux / macOS 路径与命令名需在设置里确认；`gh` 必须由 DSH 进程能通过 PATH/`ghCommand` 访问。
+- 不处理 PR 合入前审查；触发点是合入后的 Search API，可能有数分钟索引延迟。
+- GitHub Search API 单次查询最多 5 页（500 条命中）；对每周合入数百 PR 的超大仓库，需缩短轮询间隔或按分支拆分监控。
+- 使用独立 git worktree；如果目标仓库已经在同一路径/分支存在同名 worktree，会复用已有目录（重试场景），但不会自动清理失败任务留下的 worktree 或分支（会保留供检查）。
+- 契约依赖 DSH 0.3.0-rc.2 的服务形态；升级 DSH 后请先在有代表性的测试实例验证再使用。
+- 没有在多个 GitHub 账号/Enterprise host 间切换的专门 UI；`gh` 当前 active 账号即插件使用的账号。
+
+## 开发与测试
+
+```sh
+node scripts/check.mjs     # 语法、清单、locale 元数据、Client 模块启动检查
+node --test                # 零依赖单元测试（node:test）
+```
+
+测试只使用本地假对象/假命令运行器，不会访问 GitHub、不会创建会话、不会修改 DSH 配置。真实安装与集成测试请在专用测试 DSH 实例（例如 32197 的 web 实例）进行，**不要在正在使用的桌面端 profile 中反复安装测试**。
+
+## 许可证
+
+MIT

@@ -1,0 +1,63 @@
+# 架构说明
+
+## 目录与职责
+
+| 位置 | 职责 |
+|---|---|
+| `index.js` | Host 入口：创建 `PrTowerService`，启动后台循环，在 `connection` 服务就绪后注册 RPC 路由。 |
+| `client.js` | 浏览器半：动态模块，注册 `sidebar.panellist` 入口与 `main` 页签；三个页签（监控、任务、设置）全部通过 `/api/prtower/*` RPC 与 Host 通信。 |
+| `src/host/tower.js` | 核心编排：轮询、任务队列、Git worktree 准备、会话创建、轮次推进、状态解析、交接、取消/重试、重启恢复、目录/设置 API。 |
+| `src/host/github.js` | `GhClient`：使用宿主机 `gh` CLI 的仓库列表、Search API 合并 PR 搜索、PR 详情；`scrubbedEnv` 清理 DSH/密钥环境变量；失败分类。 |
+| `src/host/git.js` | `GitClient`：`fetch`、验证提交、创建/复用 worktree、只读 Git 摘要。 |
+| `src/host/prompt.js` | 模型可见提示构造与结束/交接协议解析。 |
+| `src/host/store.js` | 状态默认值、设置校验、状态归一化、原子持久化、串行 mutation 队列。 |
+| `src/host/rpc.js` | 在 `connection.fetch` 上注册 `/api/prtower/<action>`，响应 DSH RPC 网关的 `server-response` 包装。 |
+| `src/host/util.js` | 无依赖小工具与 `TowerError`。 |
+| `locale/*.json`、`icon.svg`、`docs/DETAIL.md` | Plugin Manager 的标题/描述/详情与图标。 |
+
+## 运行流程
+
+1. Host 入口创建服务并 `init()`：加载 `$DSH_HOME/pr-tower/state.json`（损坏时备份为 `.corrupt-*` 并恢复默认），启动 2 秒节奏的后台循环。
+2. 后台循环 `tick()`：
+   - 若到达轮询间隔且总开关开启：调用 `pollAll()`（不阻塞同一次 tick 的会话协调）；
+   - `reconcileAll()` 检查正在运行的会话（恢复、超时、解析结束状态、继续下一轮或交接）；
+   - `startQueued()` 在并发额度内原子地把 queued 任务提升为 running，并异步启动。
+3. `pollAll()`：
+   - 先 `gh auth status` 探测，失败只记录错误；
+   - 对每个启用的 watch 调用 `searchMergedPullRequests(repo, since-2d)`，再取候选 PR 详情（`merged`/`merged_at`/`merge_commit_sha` 等）；
+   - 过滤未合并、早于 `since`、不匹配目标分支、修复分支前缀、`[PR Tower]` 标题、跳过标签、已知修复 PR；其余建立以 `repo#PR@mergeSha` 为幂等依据的 queued 任务；已跳过的可缓存为 dismissed，避免重复请求。
+4. `runTaskStart()`：
+   - `prepareWorktree()` 确认工作区是 Git 仓库、`git fetch` 并确认合并提交存在，再 `git worktree add -b <fixBranch> <stateDir>/worktrees/<repo>-<pr>-<shortSha> <mergeSha>`（重试时复用已有 worktree/branch）。
+   - `createSession()` 用配置的 Agent 预设与 `agentOptions`（provider/model/reasoningEffort）创建 DSH 会话；`attachSession` 绑定原 DSH 工作区；`workingDirectory.set` 把会话移到隔离 worktree；应用权限预设与自动同意策略；设置标题；发送初始提示。
+5. `reconcileTask()` 在每次 tick 检查会话 Agent：
+   - Agent 不在线：尝试 `agents.resume` 恢复原会话并重新应用工作目录/权限；失败则按恢复交接处理；
+   - Agent 运行中超过 `roundTimeoutMinutes`：`cancel({kind:'hook'})` 并把任务标记失败；
+   - Agent 空闲：读取会话事件里最后一条非空 assistant 文本，解析 `PR_TOWER_STATUS` / `PR_TOWER_SUMMARY` / `PR_TOWER_FIX_PR` / 交接块；`DONE` 完成、`BLOCKED` 转人工、其余情况下若未到轮次上限则发送继续提示并把 `roundsUsed + 1`，到达上限则 `handoffTask()`。
+6. `handoffTask()`：对最后一次回复中的交接块与 `GitClient.digest()`（status/log/diff stat）组合成交接记录，写入任务；在交接额度内新建会话（同一个 worktree/分支），新会话首条提示为 `buildSuccessorPrompt()`，提示新 Agent 先用 git 确认实际状态再继续；额度用尽则标记 blocked。
+7. 取消与重试：取消会中止当前 Agent 并把任务标为 cancelled；重试把 error/blocked/cancelled 任务重新入队，使用新会话、同一 worktree 继续，并携带上一轮摘要与 Git 摘要。失败的任务保留 worktree 与分支供人工检查。
+
+## 持久化状态
+
+`state.json` 顶层字段：`version`、`settings`、`watches[]`、`tasks{}`、`dismissed{}`、`cache.repos`、`runtime`。任务记录保存 PR 元数据、隔离 worktree/分支、会话 id 链、当前会话、轮次/接力/重试计数、任务创建时的 `maxRounds`/`maxHandoffs` 预算快照、最近摘要、结果摘要、错误、交接记录与修复 PR URL。插件状态只包含非敏感元数据；不保存 token。
+
+`StateStore.mutate(fn)` 在深拷贝草稿上执行变更，成功写入临时文件并 `rename` 原子替换后才发布内存状态；所有写操作串行，失败不会破坏上一次已提交状态。
+
+## Host RPC
+
+`registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error } }`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
+
+`catalog` 优先调用 `modelController.catalog()`；当 Web 组合省略 settings/model controller 或返回空组时，退回直接读取 `llm.listProviders()` / `listModels()` / `resolveModelInfo()` 组装 provider 分组与推理强度列表。
+
+## 安全边界
+
+- **凭证**：`GhClient` 调用 `gh` 时使用清理后的环境（去除 `DSH_*` 及名字含 `KEY/PASSWORD/SECRET/TOKEN` 的变量），凭据只来自 `gh` 自己的配置/keyring。
+- **只读模式**：`mode === 'review'` 的任务在创建/恢复会话时强制使用 `reviewPermissionPreset`（默认 `read-only`），提示同时禁止文件/Git/GitHub 写操作；检查模式在任务创建时固定，不能在 prompt 中改变。
+- **修复边界**：提示禁止推送目标分支、force push、合并 PR、开启自动合并；分支名由插件预创建（`fixBranchPrefix`），修复 PR 必须 Draft。没有调用 `ctx.forge.merge` 或 `gh pr merge` 的路径。
+- **防自循环**：分支前缀、标题前缀、跳过标签、已知修复 PR URL 四重过滤。
+- **模型可见内容**：交接摘要、轮次提示、PR 元数据全部写入会话 user 消息（落在 Session log 中）；插件自有状态仅是调度缓存。Agent 的最终状态是显式协议行，缺失按继续处理并在下一轮提醒。
+- **超时与上限**：轮次数、接力次数、并发数、单轮超时、轮询区间都有硬边界；任务预算在创建时快照，后续修改全局设置不影响已存在的任务。
+
+## 测试分层
+
+- `node --test`：零依赖单元测试，使用 `test/helpers/fake-env.js` 提供假 DSH 服务、假 gh/git、假模型目录，覆盖轮询幂等与过滤、控制器错误、提示协议、设置校验/状态恢复、worktree 参数、会话创建参数、轮次推进、达到上限交接、额度耗尽、超时取消、重试、取消、重启恢复、catalog 回退、Client 模块启动与中英文词典一致性。
+- 真实集成：在专用 DSH 实例（32197 的 `dsh-rc-workhub` web 实例）上安装，验证面板渲染、GitHub CLI 仓库列表、监控绑定、合入 PR 自动建会话（仅审查）、自动修复并生成 Draft PR、修复 PR 合并不自触发。真实集成不写在单元测试里，也不应在用户正在使用的桌面 profile 中执行。

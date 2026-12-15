@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="PR Tower">
+  <defs>
+    <linearGradient id="prt-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#0f3b8f"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#prt-bg)"/>
+  <path d="M32 12l16 6.4v11.4c0 9.8-6.5 17.5-16 21.7-9.5-4.2-16-11.9-16-21.7V18.4L32 12z" fill="none" stroke="#fff" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M23.5 22.5h17M22.8 27.5h18.4M24.5 32.5h15M26.5 37.5h11" stroke="#bfdbfe" stroke-width="2.3" stroke-linecap="round"/>
+  <circle cx="46" cy="46" r="9" fill="#22c55e" stroke="#fff" stroke-width="2.2"/>
+  <path d="M41.8 46.2l2.8 2.8 5.4-5.8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
