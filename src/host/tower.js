@@ -395,7 +395,7 @@ export class PrTowerService {
     const polledAt = nowIso(this.now())
     await this.store.mutate(draft => {
       const live = draft.watches.find(w => w.id === watchId)
-      if (!live) return
+      if (!live || !live.enabled) return
       for (const [key, entry] of Object.entries(dismissed)) draft.dismissed[key] = entry
       for (const task of newTasks) {
         const duplicate = Object.values(draft.tasks).some(t => t.repo === task.repo && t.number === task.number)
@@ -985,7 +985,7 @@ export class PrTowerService {
       watch.updatedAt = at
     })
     if (!found) throw new TowerError('监控项不存在', 'PRTOWER_WATCH_MISSING')
-    if ('enabled' in patch && !this.options.manualLoop) void this.pollAll().catch(() => {})
+    if (patch.enabled === true && !this.options.manualLoop) void this.pollAll().catch(() => {})
     return { updated: true }
   }
 

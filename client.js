@@ -145,6 +145,7 @@ window.__ModuleLoader__.load({
       'misc.reposRefreshed': 'GitHub 仓库列表已刷新',
       'misc.pollDone': '轮询完成：新增 {created} 个任务，检查 {watches} 个仓库',
       'misc.pollFailed': '轮询结束，但有 {count} 个错误',
+      'misc.pollAlreadyRunning': '已有轮询正在进行，请稍后查看结果',
       'misc.confirm': '确认操作',
       'misc.yes': '确认',
       'misc.no': '取消',
@@ -283,6 +284,7 @@ window.__ModuleLoader__.load({
       'misc.reposRefreshed': 'GitHub repositories refreshed',
       'misc.pollDone': 'Poll finished: {created} new tasks, {watches} repositories checked',
       'misc.pollFailed': 'Poll finished with {count} error(s)',
+      'misc.pollAlreadyRunning': 'A poll is already running; check again shortly',
       'misc.confirm': 'Confirm',
       'misc.yes': 'Confirm',
       'misc.no': 'Cancel',
@@ -440,10 +442,10 @@ window.__ModuleLoader__.load({
       return 'dim'
     }
 
-    function selectField(label, value, onChange, options, hint, key) {
+    function selectField(label, value, onChange, options, hint, key, disabled) {
       return h('label', { className: 'prt-field', key: key || label },
         h('span', { className: 'prt-label' }, label),
-        h('select', { className: 'prt-select', value: value === undefined || value === null ? '' : value, onChange: event => onChange(event.target.value) },
+        h('select', { className: 'prt-select', value: value === undefined || value === null ? '' : value, disabled: disabled === true, onChange: event => onChange(event.target.value) },
           options.map(option => h('option', { key: option.value, value: option.value }, option.label))),
         hint ? h('span', { className: 'prt-hint' }, hint) : null)
     }
@@ -478,6 +480,8 @@ window.__ModuleLoader__.load({
       const [branchValue, setBranchValue] = useState('')
       const [draft, setDraft] = useState(null)
       const [confirmState, setConfirmState] = useState(null)
+      const [loadError, setLoadError] = useState(null)
+      const [bootKey, setBootKey] = useState(0)
       const aliveRef = useRef(true)
       const snapRef = useRef(null)
       snapRef.current = snap
@@ -508,22 +512,31 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         aliveRef.current = true
         let active = true
+        setLoadError(null)
         ;(async () => {
           const [stateRes] = await Promise.all([api.call('state'), refreshWorkspaces(), refreshCatalog()])
           if (!active) return
           if (stateRes.ok) {
+            setLoadError(null)
             setSnap(stateRes.value)
             const settings = stateRes.value.settings
             setDraft({ ...settings })
             const repoSet = stateRes.value.repos && Array.isArray(stateRes.value.repos.items) && stateRes.value.repos.items.length > 0
             if (!repoSet) void api.call('refreshRepos').then(refreshState)
           } else {
-            notify('err', tpl(t, 'misc.loadFailed', { message: stateRes.message || stateRes.code || 'unknown' }))
+            const message = tpl(t, 'misc.loadFailed', { message: stateRes.message || stateRes.code || 'unknown' })
+            setLoadError(message)
+            notify('err', message)
           }
-        })().catch(error => notify('err', tpl(t, 'misc.loadFailed', { message: error && error.message ? error.message : String(error) })))
+        })().catch(error => {
+          if (!active) return
+          const message = tpl(t, 'misc.loadFailed', { message: error && error.message ? error.message : String(error) })
+          setLoadError(message)
+          notify('err', message)
+        })
         const timer = setInterval(() => { void refreshState() }, 5000)
         return () => { active = false; aliveRef.current = false; clearInterval(timer) }
-      }, [api, refreshState, refreshWorkspaces, refreshCatalog, notify, t])
+      }, [api, refreshState, refreshWorkspaces, refreshCatalog, notify, t, bootKey])
 
       const run = useCallback(async (name, fn) => {
         if (busy) return
@@ -542,6 +555,7 @@ window.__ModuleLoader__.load({
       const onPollNow = useCallback(() => run('poll', async () => {
         const res = await api.call('pollNow')
         if (!res.ok) { notify('err', res.message || t('common.failed')); return }
+        if (res.value && res.value.skipped) { notify('warn', t('misc.pollAlreadyRunning')); await refreshState(); return }
         await refreshState()
         const v = res.value || {}
         if (Array.isArray(v.errors) && v.errors.length > 0) notify('warn', tpl(t, 'misc.pollFailed', { count: v.errors.length }))
@@ -684,7 +698,13 @@ window.__ModuleLoader__.load({
 
       if (!snap) {
         return h('div', { className: 'prt-root' }, h('div', { className: 'prt-wrap' },
-          h('div', { className: 'prt-empty' }, h('div', { className: 'prt-row', style: { justifyContent: 'center' } }, h(Spinner), h('span', null, t('common.loading'))))))
+          loadError
+            ? h('div', { className: 'prt-empty' },
+              h('div', { className: 'prt-emptyTitle' }, t('common.failed')),
+              h('p', { className: 'prt-emptyText' }, loadError),
+              h('div', { className: 'prt-row', style: { justifyContent: 'center', marginTop: '14px' } },
+                h('button', { type: 'button', className: 'prt-btn prt-btn--primary', onClick: () => setBootKey(key => key + 1) }, t('common.retry'))))
+            : h('div', { className: 'prt-empty' }, h('div', { className: 'prt-row', style: { justifyContent: 'center' } }, h(Spinner), h('span', null, t('common.loading'))))))
       }
 
       const settings = snap.settings
@@ -817,12 +837,15 @@ window.__ModuleLoader__.load({
       const renderSettings = () => {
         if (!draft) return null
         const providerOptions = [{ value: '__default__', label: t('settings.followDefault') }, ...groups.map(g => ({ value: g.id, label: g.name || g.id }))]
-        const modelOptions = currentModels.length > 0
-          ? currentModels.map(m => ({ value: m.id, label: m.name || m.id }))
-          : [{ value: draft.model || '', label: draft.model || t('common.noData') }]
-        const effortOptions = [{ value: '', label: t('settings.reasoningDefault') }, ...reasoningEfforts.map(e => ({ value: e.id, label: e.name || e.id }))]
+        const followsDefault = providerValue === '__default__'
         const defaultModel = catalog && catalog.defaultModel
         const defaultLabel = defaultModel ? defaultModel.provider + ' / ' + defaultModel.model + (defaultModel.reasoningEffort ? ' · ' + defaultModel.reasoningEffort : '') : null
+        const modelOptions = followsDefault
+          ? [{ value: '', label: defaultLabel || t('settings.followDefault') }]
+          : currentModels.length > 0
+            ? currentModels.map(m => ({ value: m.id, label: m.name || m.id }))
+            : [{ value: draft.model || '', label: draft.model || t('common.noData') }]
+        const effortOptions = [{ value: '', label: t('settings.reasoningDefault') }, ...reasoningEfforts.map(e => ({ value: e.id, label: e.name || e.id }))]
         return h('div', null,
           h('div', { className: 'prt-sectionTitle' }, t('settings.title')),
           h('div', { className: 'prt-card' },
@@ -882,8 +905,8 @@ window.__ModuleLoader__.load({
             groups.length === 0 ? h('div', { className: 'prt-hint', style: { marginBottom: '12px' } }, t('settings.noModels')) : null,
             h('div', { className: 'prt-formGrid' },
               selectField(t('settings.provider'), providerValue, onProviderChange, providerOptions),
-              selectField(t('settings.model'), draft.model || '', value => patchDraft({ model: value, reasoningEffort: '' }), modelOptions),
-              selectField(t('settings.reasoning'), draft.reasoningEffort || '', value => patchDraft({ reasoningEffort: value }), effortOptions))),
+              selectField(t('settings.model'), followsDefault ? '' : draft.model || '', value => patchDraft({ model: value, reasoningEffort: '' }), modelOptions, null, null, followsDefault),
+              selectField(t('settings.reasoning'), followsDefault ? '' : draft.reasoningEffort || '', value => patchDraft({ reasoningEffort: value }), effortOptions, null, null, followsDefault || !currentModel || reasoningEfforts.length === 0))),
 
           h('div', { className: 'prt-sectionTitle' }, t('settings.agentSection')),
           h('div', { className: 'prt-card' },
