@@ -4,7 +4,7 @@
 
 **PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的隔离 Git worktree 中自动创建一个 DSH 会话，由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；单个会话达到 50 轮仍未完成时，自动新建会话并携带交接摘要继续。
 
-> 当前版本：**0.1.0**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
+> 当前版本：**0.1.1**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
 
 ![PR Tower icon](icon.svg)
 
@@ -13,13 +13,14 @@
 - **本机 GitHub 凭证**：只通过宿主机的 `gh` CLI 访问 GitHub，使用 `gh` 自己保存的 keyring / 配置文件；插件不读取 token，状态文件、配置、会话和浏览器里都不会出现 token。
 - **仓库选择**：在面板里搜索 GitHub 仓库，绑定一个已有的 DSH 工作区，或输入任意绝对路径的本地目录（自动注册成 DSH 工作区）。
 - **后台监测**：按可配置的间隔（默认 120 秒）轮询所选仓库的新合入 PR；只处理启用监控之后合入的 PR，避免回填历史数据；持久化去重。
-- **每 PR 一个隔离 worktree**：基于准确合入提交创建独立分支与 worktree，不碰用户当前 checkout；同一 PR 的接力会话继续使用同一个 worktree 和分支。
+- **每 PR 一个隔离 worktree**：基于准确合入提交创建独立 worktree，不碰用户当前 checkout。审查并修复模式创建独立任务分支；仅审查模式使用 **detached HEAD**，不创建任何分支。同一 PR 的接力会话继续使用同一个 worktree（修复模式沿用同一分支）。
 - **会话自动执行**：自动创建 DSH 会话、挂入对应工作区、落到隔离 worktree；配置模型、推理强度、Agent 预设、权限预设和审批策略。
 - **五层防护塔工作法**：内建审查/修复提示约定：根因与架构优先、运行确定性检查、以可复核的验证证据为准、最少文字规则、无法判断时交还人工；修复必须补回归测试并运行相关检查，只开 Draft PR，不自动合并。
 - **50 轮接力**：单会话达到 `maxRounds`（默认 50）仍未完成时，解析交接摘要并新建会话继续；接力次数上限可配置（默认 2 次），超过则任务转入“需人工”。
 - **自循环防护**：自动跳过由 PR Tower 自己创建的修复分支（默认前缀 `pr-tower/fix-`）、标题以 `[PR Tower]` 开头的 PR、带跳过标签的 PR，防止修复 PR 再次触发审查形成无限循环。
 - **可观测面板**：侧栏“PR 防护塔”入口；监控、任务、设置三个页签；显示轮询状态、GitHub CLI 就绪状态、每个任务的轮次、接力次数、结果摘要、修复 PR、会话链接；可取消、重试、立即轮询；可在页面里编辑全部配置。
-- **重启恢复**：运行中的任务在 DSH Host / 插件重载后，会尝试恢复原会话并继续；恢复失败时按接力预算新建会话继续。
+- **重启与资源回收**：运行中的任务在 DSH Host / 插件重载后恢复原会话继续（包括在准备 worktree 阶段被中断的任务会重新入队）；完成、失败、取消或接力的旧 Agent 句柄会及时释放，会话记录保留并可随时重新打开。
+- **任务配置快照**：模型/提供方/推理强度、Agent 预设、权限/审批、轮次/接力上限、单轮超时在任务创建时固定，之后修改全局设置不会改变已创建任务（含恢复后的会话）的行为。
 
 ## 安装
 
@@ -77,7 +78,7 @@
 | `reasoningEffort` | `''` | 推理强度 id（来自 `modelController.catalog()`）；空串表示跟随模型默认。 |
 | `agentPreset` | `standard` | DSH Agent 预设 id。 |
 | `permissionPreset` | `danger-full-access` | 审查并修复模式的权限预设。无人值守要执行测试、git push、gh，通常需要完整权限；只在可信仓库使用。 |
-| `reviewPermissionPreset` | `read-only` | 仅审查模式的权限预设，强制只读。 |
+| `reviewPermissionPreset` | `read-only` | 固定为 `read-only`，其他值会被设置校验拒绝；仅审查模式不可放宽写权限。 |
 | `autoApprove` | `true` | 自动把会话内工具审批设为 `never`，避免后台会话卡在询问上。 |
 | `maxRounds` | `50` | 单会话轮次上限；达到上限且未 DONE 时新建接力会话。 |
 | `maxHandoffs` | `2` | 每个任务最多创建的接力会话数（默认共 3 个会话）。 |
@@ -138,11 +139,13 @@ PR_TOWER_FIX_PR: https://github.com/owner/repo/pull/123   # 创建修复 PR 时�
 ## 安全与边界
 
 - **凭证**：只调用宿主机 `gh`；子进程环境会移除 `DSH_*` 以及名字含 `KEY/PASSWORD/SECRET/TOKEN` 的变量，确保 `gh` 使用自己的 keyring/config 凭据，不从环境变量偷取或泄露 token。插件**不读取** `gh auth token`，不把 token 写入状态文件或发给 Client。
-- **文件系统**：状态只在 `$DSH_HOME/pr-tower/` 下；隔离 worktree 在 `$DSH_HOME/pr-tower/worktrees/<repo>-<pr>-<sha>/`；分支名为 `pr-tower/fix-<pr>-<sha>`。
+- **Git 执行加固**：插件调用 Git 时同样清除 `DSH_*`、含 `KEY/PASSWORD/SECRET/TOKEN` 的环境变量以及外部 `GIT_CONFIG_*`/`GIT_DIR` 等覆盖；所有命令关闭 hooks 与 fsmonitor，worktree 检出时逐项禁用已配置的 clean/smudge/process filter，避免仓库配置借插件执行任意程序或读取宿主机环境。
+- **文件系统**：状态只在 `$DSH_HOME/pr-tower/` 下；隔离 worktree 在 `$DSH_HOME/pr-tower/worktrees/<repo>-<pr>-<sha>/`；修复模式分支名为 `pr-tower/fix-<pr>-<sha>`，仅审查模式为 detached HEAD（不建分支）。
+- **只读模式**：`review` 任务强制使用 `read-only` 权限预设（不可通过设置放宽），使用无分支的 detached HEAD worktree，并在提示中禁止文件、Git、GitHub 写操作。
 - **提示注入**：PR 标题、正文、代码和仓库文档被明确当作不可信数据；代码审查 Agent 仍可能被仓库内容诱导。高风险仓库请使用 `review` 模式或更严格的沙箱预设，不要给不可信仓库 `danger-full-access`。
 - **自动修复权限**：默认的 `danger-full-access` + 自动同意等于把宿主机用户权限交给 Agent。可按需将 `permissionPreset` 改为 `workspace-write`，但在很多环境下 `push`、`gh`、`git worktree` 的元数据写入会受沙箱限制，需自行验证。
 - **不自动合并**：没有任何合并修复 PR 的代码路径；修复 PR 为 Draft，合并与合并后责任留给人类。
-- **24×7 运行前提**：插件随 DSH Host 运行。DSH 进程退出、机器休眠/重启期间不会监测 GitHub；需要真正的 7×24 请用系统服务/任务计划让 DSH 进程常驻。重启后已入队的 queued 任务会继续启动，运行中的任务会尝试恢复原会话。
+- **24×7 运行前提**：插件随 DSH Host 运行。DSH 进程退出、机器休眠/重启期间不会监测 GitHub；需要真正的 7×24 请用系统服务/任务计划让 DSH 进程常驻。重启后已入队的 queued 任务会继续启动，运行中的任务会恢复原会话，准备阶段被中断的任务会重新入队。
 
 ## 已知限制
 

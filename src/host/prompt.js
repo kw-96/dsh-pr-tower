@@ -98,7 +98,9 @@ export function buildInitialPrompt(task, settings, context) {
     `目标分支：${task.baseBranch}；源分支：${task.headBranch}`,
     `PR 链接：${task.url}`,
     `独立工作目录：${task.worktreePath}`,
-    `当前任务分支：${task.fixBranch}（插件已经为你创建并检出的隔离 Git worktree；不要切换到其他目录或分支）`,
+    reviewOnly
+      ? '该目录是 detached HEAD 的隔离 Git worktree：仅用于只读审查，不要创建分支、提交或推送，也不要切换到其他目录。'
+      : `当前任务分支：${task.fixBranch}（插件已经为你创建并检出的隔离 Git worktree；不要切换到其他目录或分支）`,
     `执行模式：${reviewOnly ? '仅审查（read-only，禁止修改任何文件、分支或远端）' : '审查并修复（可在当前任务分支修改、提交、推送并创建 Draft PR）'}`,
     '',
     metadataBlock(task),
@@ -144,7 +146,9 @@ export function buildContinuationPrompt(task, round, settings, extra = {}) {
   const lastRound = round >= settings.maxRounds
   const lines = [
     `继续执行 PR 防护塔任务：${task.repo} #${task.number}（合入提交 ${task.mergeCommitSha}），当前是同一会话的第 ${round}/${settings.maxRounds} 轮。`,
-    `工作目录：${task.worktreePath}；任务分支：${task.fixBranch}；模式：${task.mode === 'review' ? '仅审查（只读）' : '审查并修复'}。`,
+    task.mode === 'review'
+      ? `工作目录：${task.worktreePath}（detached HEAD，只读审查）；模式：仅审查（只读）。`
+      : `工作目录：${task.worktreePath}；任务分支：${task.fixBranch}；模式：审查并修复。`,
     '先检查当前工作区的真实状态（`git status --short`、`git log --oneline -5`、已有改动和上轮工具结果），不要只依赖上轮叙述，也不要重复已完成的工作。',
   ]
   if (extra.missingStatus) {
@@ -181,7 +185,9 @@ export function buildSuccessorPrompt(task, settings, handoffText, digest, option
     `仓库：${task.repo}；PR：#${task.number} ${task.title}`,
     `合入提交：${task.mergeCommitSha}；目标分支：${task.baseBranch}；PR 链接：${task.url}`,
     `工作目录：${task.worktreePath}`,
-    `任务分支：${task.fixBranch}（同一隔离 worktree，之前会话的未提交改动可能还在）`,
+    reviewOnly
+      ? '工作目录：同一个 detached HEAD 隔离 worktree（只读审查，不要创建分支或提交）。'
+      : `任务分支：${task.fixBranch}（同一隔离 worktree，之前会话的未提交改动可能还在）`,
     `执行模式：${reviewOnly ? '仅审查（read-only，禁止修改任何文件、分支或远端）' : '审查并修复（可修改、提交、推送当前任务分支并创建 Draft PR）'}`,
     '',
     '## 上一段会话的交接',

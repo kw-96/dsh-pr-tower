@@ -44,10 +44,19 @@ test('initial prompt carries task metadata, untrusted warning, five-layer method
   ]) {
     if (needle) assert.ok(fix.includes(needle), `missing ${needle}`)
   }
-  const review = buildInitialPrompt({ ...task, mode: 'review' }, { ...DEFAULT_SETTINGS, maxRounds: 50 }, { workspacePath: '/repo', sessionNumber: 1 })
+  const reviewTask = { ...task, mode: 'review', fixBranch: null }
+  const review = buildInitialPrompt(reviewTask, { ...DEFAULT_SETTINGS, maxRounds: 50 }, { workspacePath: '/repo', sessionNumber: 1 })
   assert.ok(review.includes('仅审查（read-only，禁止修改任何文件、分支或远端）'))
   assert.ok(review.includes('只读：禁止编辑文件'))
   assert.ok(!review.includes('git push -u origin <任务分支>'))
+  assert.ok(review.includes('detached HEAD'))
+  assert.ok(!review.includes('任务分支：null'))
+  const reviewContinuation = buildContinuationPrompt(reviewTask, 2, { ...DEFAULT_SETTINGS, maxRounds: 50 }, {})
+  assert.ok(reviewContinuation.includes('detached HEAD'))
+  assert.ok(!reviewContinuation.includes('任务分支：'))
+  const reviewSuccessor = buildSuccessorPrompt(reviewTask, DEFAULT_SETTINGS, '上一段交接', null, { reason: 'round-limit' })
+  assert.ok(reviewSuccessor.includes('detached HEAD'))
+  assert.ok(!reviewSuccessor.includes('任务分支：'))
 })
 
 test('continuation prompt marks the final round and asks for a handoff', () => {

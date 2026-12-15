@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir } from 'node:fs/promises'
+import path from 'node:path'
 import { PrTowerService, extractLastAssistantText, makeUserMessage } from '../src/host/tower.js'
 import { createFakeEnv, emitAssistant, waitFor } from './helpers/fake-env.js'
 
@@ -108,6 +110,8 @@ test('polls a merged PR once, starts one isolated Session with chosen model/reas
     assert.equal(current.summary, '已修复并通过 12 个测试')
     assert.equal(current.fixPrUrl, 'https://github.com/kw-96/demo/pull/99')
     assert.equal(agent.followups.length, 2)
+    assert.equal(env.agents.get(created.sessionId), undefined, 'completed Agent is disposed')
+    assert.ok(env.agents.sessions.has(created.sessionId), 'persisted Session remains available for resume')
     assert.deepEqual(await service.cancelTask(task.id), { cancelled: false })
   } finally {
     await service.stop()
@@ -134,10 +138,16 @@ test('review mode forces read-only permission and poll skips self-created PRs, l
     const task = await startTask(service, env)
     assert.equal(task.number, 7)
     assert.equal(task.mode, 'review')
+    assert.equal(task.fixBranch, null)
     assert.equal(env.agents.created[0].agent.permissionPreset, 'read-only')
+    const reviewWorktreeCall = env.git.calls.find(([name]) => name === 'ensureWorktree')
+    assert.equal(reviewWorktreeCall[1].branch, null, 'review tasks use a detached worktree without creating a branch')
     const prompt = env.agents.created[0].agent.followups[0].content[0].text
     assert.ok(prompt.includes('仅审查（read-only，禁止修改任何文件、分支或远端）'))
     assert.ok(prompt.includes('禁止 git commit/push'))
+    assert.ok(prompt.includes('detached HEAD'))
+    assert.ok(!prompt.includes('任务分支：'))
+    await assert.rejects(service.saveSettings({ reviewPermissionPreset: 'danger-full-access' }), /仅审查模式强制使用 read-only/)
     // Dismissed PRs stay ignored on subsequent polls.
     const again = await service.pollAll()
     assert.equal(again.newTasks, 0)
@@ -181,6 +191,8 @@ test('reaching the round limit creates a successor Session in the same worktree;
     assert.equal(task.roundsUsed, 1)
     assert.equal(task.phase, 'running')
     assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.get(firstSession), undefined, 'old Agent is disposed after handoff')
+    assert.ok(env.agents.get(task.currentSessionId), 'successor Agent is live')
     const second = env.agents.created[1]
     assert.equal(second.meta.cwd, env.repoDir)
     assert.equal(second.agent.session.header.workdir, worktree, 'successor stays in the same worktree')
@@ -202,6 +214,7 @@ test('reaching the round limit creates a successor Session in the same worktree;
     assert.equal(task.status, 'blocked')
     assert.match(task.summary, /最大接力次数/)
     assert.equal(env.agents.created.length, 2, 'no third Session beyond maxHandoffs')
+    assert.equal(env.agents.get(task.currentSessionId), undefined, 'blocked task Agent is disposed')
   } finally {
     await service.stop()
     await env.cleanup()
@@ -251,6 +264,7 @@ test('round timeout cancels the Agent and marks error; retry creates a new Sessi
     assert.match(task.error, /超过 1 分钟未完成/)
     assert.equal(firstAgent.cancelCalls.length, 1)
     assert.equal(firstAgent.cancelCalls[0].kind, 'hook')
+    assert.equal(env.agents.get(firstSession), undefined, 'failed Agent is disposed')
 
     assert.deepEqual(await service.retryTask(task.id), { retried: true })
     task = service.store.snapshot().tasks[task.id]
@@ -275,6 +289,7 @@ test('round timeout cancels the Agent and marks error; retry creates a new Sessi
     task = service.store.snapshot().tasks[task.id]
     assert.equal(task.status, 'cancelled')
     assert.equal(env.agents.created[1].agent.cancelCalls[0].kind, 'user')
+    assert.equal(env.agents.get(task.sessionIds[1]), undefined, 'cancelled Agent is disposed')
     assert.deepEqual(await service.cancelTask(task.id), { cancelled: false })
     await assert.rejects(service.retryTask('missing-task'), /不存在/)
   } finally {
@@ -315,6 +330,7 @@ test('a new Host/service instance resumes an interrupted Session, re-applies pol
     assert.equal(resumedAgent.followups.length, 1)
     assert.ok(resumedAgent.followups[0].content[0].text.includes('第 2/50 轮'))
     await restarted.stop()
+    assert.equal(env.agents.get(sessionId), undefined, 'stopping the service releases its Agent handles')
   } finally {
     await env.cleanup()
   }
@@ -333,7 +349,7 @@ test('catalog, workspaces, settings validation, watch updates/removal and repo r
     assert.equal(repos.error, null)
     const watch = await addWatch(service, env)
     await assert.rejects(addWatch(service, env), /已在监控列表/)
-    await assert.rejects(service.addWatch({ repo: 'kw-96/demo', workspacePath: '/does/not/exist/anywhere' }), /目录不存在/)
+    await assert.rejects(service.addWatch({ repo: 'kw-96/other', workspacePath: '/does/not/exist/anywhere' }), /目录不存在/)
     await assert.rejects(service.addWatch({ repo: 'bad' }), /owner\/name/)
     await service.updateWatch(watch.id, { enabled: false, branch: 'main' })
     let snap = service.getSnapshot()
@@ -382,6 +398,210 @@ test('tasks snapshot their round and handoff budgets at creation, and the catalo
     assert.equal(catalog.groups.length, 1)
     assert.equal(catalog.groups[0].models[0].id, 'deepseek-flash')
     assert.deepEqual(catalog.groups[0].models[0].reasoning.efforts, [{ id: 'low', name: 'Low' }])
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('a task left running without a Session (Host crash during preparation) is requeued and completed', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 21, mergeCommitSha: '2'.repeat(40) })
+    await service.pollAll()
+    const taskId = Object.keys(service.store.snapshot().tasks)[0]
+    await service.store.mutate(draft => {
+      const task = draft.tasks[taskId]
+      task.status = 'running'
+      task.phase = 'preparing'
+      task.currentSessionId = null
+      task.startedAt = new Date(env.now()).toISOString()
+    })
+    await service.reconcileAll()
+    let task = service.store.snapshot().tasks[taskId]
+    assert.equal(task.status, 'queued')
+    assert.equal(task.phase, 'queued')
+    assert.equal(task.startedAt, null)
+    task = await startTask(service, env)
+    assert.equal(task.status, 'running')
+    assert.ok(task.currentSessionId)
+    const agent = env.agents.created[0].agent
+    emitAssistant(agent, '继续并完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 恢复后完成')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[taskId].status, 'done')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('cancelling a task while its Session is being resumed prevents follow-up work and disposes the resumed Agent', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 22, mergeCommitSha: '3'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    const sessionId = task.currentSessionId
+    const originalAgent = env.agents.get(sessionId)
+    emitAssistant(originalAgent, '中断前。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 之前一輪')
+    env.agents.simulateDrop(sessionId)
+
+    const originalResume = env.agents.resume.bind(env.agents)
+    let releaseResume = null
+    let markStarted
+    const started = new Promise(resolve => { markStarted = resolve })
+    let resumedAgent = null
+    env.agents.resume = async options => {
+      markStarted()
+      await new Promise(resolve => { releaseResume = resolve })
+      const handle = await originalResume(options)
+      resumedAgent = handle.agent
+      return handle
+    }
+    const reconciling = service.reconcileTask(task.id)
+    await started
+    const cancelled = await service.cancelTask(task.id)
+    assert.deepEqual(cancelled, { cancelled: true })
+    releaseResume()
+    await reconciling
+    assert.equal(service.store.snapshot().tasks[task.id].status, 'cancelled')
+    assert.ok(env.resumed.includes(sessionId), 'resume was in flight during cancellation')
+    assert.ok(resumedAgent, 'resumed Agent was created')
+    assert.equal(resumedAgent.followups.length, 0, 'no continuation may be sent to a cancelled task')
+    assert.equal(env.agents.get(sessionId), undefined, 'late resumed Agent is disposed')
+  } finally {
+    env.agents.resume = env.agents.resume.bind(env.agents)
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('execution settings are snapshotted on the task and used for its Session and later resume', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({
+      mode: 'review-fix', provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high',
+      agentPreset: 'reviewer', permissionPreset: 'workspace-write', reviewPermissionPreset: 'read-only',
+      autoApprove: true, roundTimeoutMinutes: 15, maxRounds: 3, maxHandoffs: 1,
+    })
+    await addWatch(service, env)
+    addPr(env, { number: 23, mergeCommitSha: '4'.repeat(40) })
+    await service.pollAll()
+    // Change every execution-related global setting before the queued task starts.
+    await service.saveSettings({
+      provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'low', agentPreset: 'standard',
+      permissionPreset: 'read-only', autoApprove: false, roundTimeoutMinutes: 1, maxRounds: 9, maxHandoffs: 5,
+    })
+    const task = await startTask(service, env)
+    const created = env.agents.created[0]
+    assert.deepEqual(created.agentOptions, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    assert.equal(created.meta.agentPreset, 'reviewer')
+    assert.equal(created.agent.permissionPreset, 'workspace-write')
+    assert.equal(created.agent.approvalPolicy, 'never')
+    assert.ok(created.agent.followups[0].content[0].text.includes('轮次上限是 3 轮'))
+
+    emitAssistant(created.agent, '继续。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 阶段一')
+    env.agents.simulateDrop(task.currentSessionId)
+    await service.reconcileAll()
+    const resumedAgent = env.agents.get(task.currentSessionId)
+    assert.ok(resumedAgent)
+    assert.deepEqual(resumedAgent.options, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    assert.equal(resumedAgent.mountedPreset, 'reviewer')
+    assert.equal(resumedAgent.permissionPreset, 'workspace-write')
+    assert.equal(resumedAgent.approvalPolicy, 'never')
+    // The timeout still comes from the task snapshot (15 minutes), not the later global value of 1 minute.
+    env.advance(2 * 60 * 1000)
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[task.id].status, 'running')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('status parsing ignores assistant messages from earlier rounds when the current round has no new reply', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxRounds: 5 })
+    await addWatch(service, env)
+    addPr(env, { number: 24, mergeCommitSha: '5'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    const agent = env.agents.created[0].agent
+    emitAssistant(agent, '第一轮报告。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 旧摘要不应复用')
+    await service.reconcileAll()
+    assert.equal(agent.followups.length, 2)
+    // Round 2 ends without producing any new assistant text (for example an interrupted/empty turn).
+    agent.session.events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'interrupted' } } })
+    agent.status = 'idle'
+    await service.reconcileAll()
+    assert.equal(agent.followups.length, 3)
+    const thirdPrompt = agent.followups[2].content[0].text
+    assert.ok(thirdPrompt.includes('没有找到规定的 PR_TOWER_STATUS'))
+    assert.equal(thirdPrompt.includes('旧摘要不应复用'), false)
+    assert.equal(service.store.snapshot().tasks[task.id].roundsUsed, 3)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('direct polls advance the scheduler clock and disabled or watch-less settings do not trigger polling', async () => {
+  const { env, service } = await setup()
+  try {
+    let pollCalls = 0
+    const realPollAll = service.pollAll.bind(service)
+    service.pollAll = async () => { pollCalls += 1; return { watches: 0, newTasks: 0, skippedPullRequests: 0, errors: [] } }
+    service.options.manualLoop = false // exercise requestPollIfActive without starting the timer loop
+
+    await service.saveSettings({ enabled: false })
+    assert.equal(pollCalls, 0)
+    await service.saveSettings({ enabled: true })
+    assert.equal(pollCalls, 0, 'no enabled watch yet')
+    const watch = await addWatch(service, env)
+    assert.equal(pollCalls, 1, 'adding the first watch starts one poll')
+    await service.updateWatch(watch.id, { enabled: false })
+    assert.equal(pollCalls, 1, 'disabling a watch does not poll')
+    await service.updateWatch(watch.id, { enabled: true })
+    assert.equal(pollCalls, 2, 'enabling a watch starts one poll')
+
+    service.pollAll = realPollAll
+    service.runtime.lastPollAttempt = null
+    await service.pollAll()
+    const lastAttempt = service.runtime.lastPollAttempt
+    assert.ok(Number.isFinite(lastAttempt) && lastAttempt > 0, 'pollAll advances lastPollAttempt')
+    const callsAfterPoll = env.gh.calls.length
+    await service.tick()
+    assert.equal(env.gh.calls.length, callsAfterPoll, 'an immediate tick does not poll again')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('addWatch rejects duplicates and non-Git directories before creating any DSH workspace', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    const workspacesBefore = env.workspaces.list().length
+    const otherDir = path.join(env.root, 'other-repo')
+    await mkdir(otherDir)
+    await assert.rejects(addWatch(service, env, { workspacePath: otherDir }), /已在监控列表/)
+    assert.equal(env.workspaces.list().length, workspacesBefore, 'duplicate rejected before workspace creation')
+    assert.equal(env.workspaces.list().some(w => w.path === path.resolve(otherDir)), false)
+
+    const notGit = path.join(env.root, 'not-a-git-repo')
+    await mkdir(notGit)
+    const originalTopLevel = env.git.topLevel.bind(env.git)
+    env.git.topLevel = async dir => {
+      if (dir === path.resolve(notGit) || dir === notGit) throw new Error('not a git repository')
+      return originalTopLevel(dir)
+    }
+    await assert.rejects(service.addWatch({ repo: 'kw-96/another', workspacePath: notGit }), /不是可用的 Git 仓库/)
+    assert.equal(env.workspaces.list().length, workspacesBefore, 'non-Git directory rejected before workspace creation')
+    env.git.topLevel = originalTopLevel
   } finally {
     await service.stop()
     await env.cleanup()

@@ -15,6 +15,27 @@ export class GitError extends Error {
   }
 }
 
+const HARDENED_CONFIG = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+
+/**
+ * Environment passed to git: keep ordinary process variables, drop DSH and secret-like names,
+ * drop ambient Git repository/config overrides, and disable LFS smudge downloads.
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function scrubbedGitEnv(env = process.env) {
+  const out = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue
+    if (key.startsWith('DSH_')) continue
+    if (/(?:KEY|PASSWORD|SECRET|TOKEN)/i.test(key)) continue
+    if (/^(?:GIT_CONFIG|GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_COMMON_DIR|GIT_NAMESPACE)/.test(key)) continue
+    out[key] = value
+  }
+  out.GIT_TERMINAL_PROMPT = '0'
+  out.GIT_LFS_SKIP_SMUDGE = '1'
+  return out
+}
+
 function defaultRunner(command, args, options) {
   return new Promise((resolve, reject) => {
     execFile(command, args, {
@@ -22,7 +43,7 @@ function defaultRunner(command, args, options) {
       timeout: options.timeoutMs,
       maxBuffer: 20 * 1024 * 1024,
       windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...scrubbedGitEnv(), ...(options.env || {}) },
     }, (error, stdout, stderr) => {
       if (error) {
         const wrapped = new Error(stderr || error.message)
@@ -52,11 +73,14 @@ export class GitClient {
   /**
    * @param {string} cwd
    * @param {string[]} args
-   * @param {{ timeoutMs?: number }} [options]
+   * @param {{ timeoutMs?: number, env?: Record<string, string> }} [options]
    */
   async run(cwd, args, options = {}) {
     try {
-      const result = await this.runner(this.command, ['-C', cwd, ...args], { timeoutMs: options.timeoutMs || this.timeoutMs })
+      const result = await this.runner(this.command, ['-C', cwd, ...HARDENED_CONFIG, ...args], {
+        timeoutMs: options.timeoutMs || this.timeoutMs,
+        ...(options.env ? { env: options.env } : {}),
+      })
       return result.stdout
     } catch (error) {
       const detail = truncate(safeMessage(error, 2000), 2000)
@@ -97,12 +121,44 @@ export class GitClient {
   }
 
   /**
-   * Ensure a dedicated worktree exists at `path` on its own branch.
+   * Disable every configured clean/smudge/process filter for one checkout without editing Git config.
+   * @param {string} root
+   * @returns {Promise<Record<string, string>>}
+   */
+  async filterOverrides(root) {
+    let names = []
+    try {
+      const out = await this.run(root, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'], { timeoutMs: 30000 })
+      names = out.split('\0').filter(Boolean)
+    } catch {
+      return {}
+    }
+    const drivers = new Set()
+    for (const name of names) {
+      const match = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(name)
+      if (match && match[1]) drivers.add(match[1])
+    }
+    const env = {}
+    let index = 0
+    for (const driver of drivers) {
+      for (const attribute of ['clean', 'smudge', 'process', 'required']) {
+        env[`GIT_CONFIG_KEY_${index}`] = `filter.${driver}.${attribute}`
+        env[`GIT_CONFIG_VALUE_${index}`] = attribute === 'required' ? 'false' : ''
+        index += 1
+      }
+    }
+    if (index > 0) env.GIT_CONFIG_COUNT = String(index)
+    return env
+  }
+
+  /**
+   * Ensure a dedicated worktree exists at `path` on its own branch, or detached HEAD when branch is null.
    * Existing worktree/branch from an earlier attempt is reused so retries keep uncommitted work.
-   * @param {{ root: string, path: string, branch: string, mergeSha: string, baseBranch?: string, remote?: string }} input
+   * @param {{ root: string, path: string, branch: string | null, mergeSha: string, baseBranch?: string, remote?: string }} input
    */
   async ensureWorktree(input) {
     const { root, path: worktreePath, branch, mergeSha, baseBranch, remote = 'origin' } = input
+    const branchName = typeof branch === 'string' && branch.length > 0 ? branch : null
     if (!mergeSha || !/^[0-9a-f]{7,64}$/i.test(mergeSha)) {
       throw new TowerError(`无效的合入提交：${mergeSha}`, 'PRTOWER_INVALID_COMMIT')
     }
@@ -113,7 +169,7 @@ export class GitClient {
         // Reuse an existing checkout from a retry; make sure Git still recognizes it.
         await this.run(worktreePath, ['rev-parse', '--is-inside-work-tree'])
         const head = (await this.run(worktreePath, ['rev-parse', 'HEAD'])).trim()
-        return { created: false, path: worktreePath, branch, head }
+        return { created: false, path: worktreePath, branch: branchName, head, detached: branchName === null }
       }
     } catch {
       // Missing or not a Git checkout: create it below. A non-empty broken path makes git fail loudly.
@@ -140,13 +196,19 @@ export class GitClient {
       throw new TowerError(`本地仓库找不到合入提交 ${mergeSha}。请确认 ${remote} 可达且该提交已合入远端分支。`, 'PRTOWER_COMMIT_MISSING')
     }
 
-    const exists = await this.branchExists(root, branch)
-    const args = exists
-      ? ['worktree', 'add', worktreePath, branch]
-      : ['worktree', 'add', '-b', branch, worktreePath, mergeSha]
-    await this.run(root, args)
+    let args
+    if (branchName) {
+      const exists = await this.branchExists(root, branchName)
+      args = exists
+        ? ['worktree', 'add', worktreePath, branchName]
+        : ['worktree', 'add', '-b', branchName, worktreePath, mergeSha]
+    } else {
+      args = ['worktree', 'add', '--detach', worktreePath, mergeSha]
+    }
+    const filterEnv = await this.filterOverrides(root)
+    await this.run(root, args, { env: filterEnv })
     const head = (await this.run(worktreePath, ['rev-parse', 'HEAD'])).trim()
-    return { created: true, path: worktreePath, branch, head }
+    return { created: true, path: worktreePath, branch: branchName, head, detached: branchName === null }
   }
 
   /** Small read-only digest used when a session reaches its round limit. */

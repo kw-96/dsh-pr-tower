@@ -127,6 +127,7 @@ export class PrTowerService {
       githubAuth: null,
       activeStarts: new Set(),
       processedIdle: new Map(),
+      handles: new Map(),
     }
     this.ready = null
   }
@@ -177,6 +178,7 @@ export class PrTowerService {
       clearTimeout(this.runtime.tickTimer)
       this.runtime.tickTimer = null
     }
+    for (const sessionId of [...this.runtime.handles.keys()]) await this.disposeAgent(sessionId)
     try { await this.store.flush() } catch { /* shutdown is best effort */ }
   }
 
@@ -184,6 +186,55 @@ export class PrTowerService {
   syncCliCommands(settings) {
     if (settings.ghCommand) this.github.command = settings.ghCommand
     if (settings.gitCommand) this.git.command = settings.gitCommand
+  }
+
+  /** Release the live Agent handle for one Session; persisted Session data remains readable and resumable. */
+  async disposeAgent(sessionId) {
+    if (!sessionId) return
+    const handle = this.runtime.handles.get(sessionId)
+    this.runtime.handles.delete(sessionId)
+    if (!handle) return
+    try {
+      await handle.dispose?.()
+    } catch (error) {
+      this.warn(`dispose session ${sessionId} failed: ${safeMessage(error, 200)}`)
+    }
+  }
+
+  /** Freeze execution-related settings at task creation so later global edits cannot change an in-flight task. */
+  taskSettingsSnapshot(settings) {
+    return {
+      agentPreset: settings.agentPreset,
+      permissionPreset: settings.permissionPreset,
+      reviewPermissionPreset: 'read-only',
+      provider: settings.provider,
+      model: settings.model,
+      reasoningEffort: settings.reasoningEffort,
+      autoApprove: settings.autoApprove,
+      roundTimeoutMinutes: settings.roundTimeoutMinutes,
+      maxRounds: settings.maxRounds,
+      maxHandoffs: settings.maxHandoffs,
+    }
+  }
+
+  /** Effective settings for one task: its snapshot wins over current global settings. */
+  effectiveSettings(task, settings) {
+    const merged = { ...settings, ...(task?.agentPreset !== undefined ? { agentPreset: task.agentPreset } : {}) }
+    if (task?.permissionPreset !== undefined) merged.permissionPreset = task.permissionPreset
+    merged.reviewPermissionPreset = 'read-only'
+    for (const key of ['provider', 'model', 'reasoningEffort', 'autoApprove', 'roundTimeoutMinutes', 'maxRounds', 'maxHandoffs']) {
+      if (task?.[key] !== undefined) merged[key] = task[key]
+    }
+    return merged
+  }
+
+  /** Poll only when globally enabled, at least one watch is enabled, and the timer loop is active. */
+  requestPollIfActive() {
+    if (this.options.manualLoop) return
+    const state = this.store.snapshot()
+    if (!state.settings.enabled || !state.watches.some(watch => watch.enabled)) return
+    this.runtime.lastPollAttempt = this.now()
+    void this.pollAll().catch(error => this.warn(`poll failed: ${safeMessage(error)}`))
   }
 
   /** @param {number} delay */
@@ -209,7 +260,6 @@ export class PrTowerService {
       const due = this.runtime.lastPollAttempt === null
         || now - this.runtime.lastPollAttempt >= settings.pollIntervalSeconds * 1000
       if (settings.enabled && due) {
-        this.runtime.lastPollAttempt = now
         void this.pollAll().catch(error => this.warn(`poll failed: ${safeMessage(error)}`))
       }
       await this.reconcileAll()
@@ -246,6 +296,7 @@ export class PrTowerService {
   async pollAll() {
     if (this.runtime.polling) return { skipped: true, watches: 0, newTasks: 0, skippedPullRequests: 0, errors: [] }
     this.runtime.polling = true
+    this.runtime.lastPollAttempt = this.now()
     const summary = { watches: 0, newTasks: 0, skippedPullRequests: 0, errors: [] }
     try {
       const state = this.store.snapshot()
@@ -362,10 +413,11 @@ export class PrTowerService {
         additions: pr.additions,
         deletions: pr.deletions,
         mode: settings.mode,
+        ...this.taskSettingsSnapshot(settings),
         workspaceId: watch.workspaceId,
         workspacePath: watch.workspacePath,
         worktreePath: path.join(this.worktreeRoot, `${repoSlug(watch.repo)}-${pr.number}-${shortSha}`),
-        fixBranch: `${settings.fixBranchPrefix}${pr.number}-${shortSha}`,
+        fixBranch: settings.mode === 'review' ? null : `${settings.fixBranchPrefix}${pr.number}-${shortSha}`,
         status: 'queued',
         phase: 'queued',
         sessionIds: [],
@@ -373,8 +425,6 @@ export class PrTowerService {
         currentSessionId: null,
         roundsUsed: 0,
         handoffCount: 0,
-        maxRounds: settings.maxRounds,
-        maxHandoffs: settings.maxHandoffs,
         retryCount: 0,
         pendingKind: 'initial',
         roundStartedAt: null,
@@ -471,9 +521,8 @@ export class PrTowerService {
     if (workingDirectory && typeof workingDirectory.set === 'function' && task.worktreePath) {
       await workingDirectory.set(agent, task.worktreePath)
     }
-    const presetName = task.mode === 'review'
-      ? (settings.reviewPermissionPreset || 'read-only')
-      : settings.permissionPreset
+    // Review-only tasks are always read-only, regardless of any stored or patched preset value.
+    const presetName = task.mode === 'review' ? 'read-only' : settings.permissionPreset
     const permissions = this.service('permissionPresets')
     if (permissions && typeof permissions.set === 'function') {
       if (typeof permissions.resolve === 'function') permissions.resolve(presetName)
@@ -494,7 +543,7 @@ export class PrTowerService {
     const state = this.store.snapshot()
     const task = state.tasks[taskId]
     if (!task || task.status !== 'running') return null
-    const settings = state.settings
+    const settings = this.effectiveSettings(task, state.settings)
     const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
     const agents = this.service('agents')
     if (!agents || typeof agents.create !== 'function') throw new TowerError('DSH agents 服务不可用', 'PRTOWER_NO_AGENTS')
@@ -522,6 +571,7 @@ export class PrTowerService {
           if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
         },
       })
+      this.runtime.handles.set(sessionId, handle)
       const agent = handle.agent
       if (!agent) throw new TowerError('DSH 没有返回 Agent', 'PRTOWER_NO_AGENT')
       await workspace.attachSession(sessionId)
@@ -531,22 +581,21 @@ export class PrTowerService {
       if (titles && typeof titles.rename === 'function') {
         try { titles.rename(agent.session, this.titleFor(task, settings)) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
       }
-      const effectiveSettings = {
-        ...settings,
-        maxRounds: task.maxRounds ?? settings.maxRounds,
-        maxHandoffs: task.maxHandoffs ?? settings.maxHandoffs,
-      }
       const prompt = kind === 'initial'
-        ? buildInitialPrompt(task, effectiveSettings, { workspacePath: workspace.path, sessionNumber: task.handoffCount + 1 })
-        : buildSuccessorPrompt(task, effectiveSettings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
+        ? buildInitialPrompt(task, settings, { workspacePath: workspace.path, sessionNumber: task.handoffCount + 1 })
+        : buildSuccessorPrompt(task, settings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
       const live = this.store.snapshot().tasks[taskId]
       if (!live || live.status !== 'running') {
         // The task was cancelled while its Session was being created.
         if (attached) { try { await workspace.detachSession(sessionId) } catch { /* best effort */ } }
+        this.runtime.handles.delete(sessionId)
         try { await handle.dispose?.() } catch { /* best effort */ }
         return null
       }
       agent.followup(makeUserMessage(prompt))
+      const roundStartedEventCount = typeof agent.session?.snapshotEvents === 'function'
+        ? agent.session.snapshotEvents().length
+        : 0
       const at = nowIso(this.now())
       await this.store.mutate(draft => {
         const current = draft.tasks[taskId]
@@ -555,6 +604,7 @@ export class PrTowerService {
         current.currentSessionId = sessionId
         current.roundsUsed = 1
         current.roundStartedAt = at
+        current.roundStartedEventCount = roundStartedEventCount
         current.phase = 'running'
         current.updatedAt = at
         current.pendingKind = 'initial'
@@ -563,6 +613,7 @@ export class PrTowerService {
       })
       return { agent, sessionId }
     } catch (error) {
+      if (sessionId) this.runtime.handles.delete(sessionId)
       if (attached && sessionId) {
         try { await workspace.detachSession(sessionId) } catch { /* best effort */ }
       }
@@ -593,7 +644,7 @@ export class PrTowerService {
     const result = await this.git.ensureWorktree({
       root,
       path: task.worktreePath,
-      branch: task.fixBranch,
+      branch: task.fixBranch ?? null,
       mergeSha: task.mergeCommitSha,
       baseBranch: task.baseBranch,
       remote: settings.remote || 'origin',
@@ -606,7 +657,7 @@ export class PrTowerService {
       current.workspacePath = workspace.path || current.workspacePath
       current.gitRoot = root
       current.worktreePath = result.path || task.worktreePath
-      current.fixBranch = result.branch || task.fixBranch
+      current.fixBranch = result.branch === undefined ? task.fixBranch : result.branch
       current.worktreeReadyAt = at
       current.updatedAt = at
     })
@@ -681,6 +732,7 @@ export class PrTowerService {
 
   /** Resume an Agent on a persisted session after a Host restart / plugin reload. */
   async resumeAgent(task, settings) {
+    const effective = this.effectiveSettings(task, settings)
     const agents = this.service('agents')
     if (!agents || typeof agents.resume !== 'function') throw new TowerError('DSH agents.resume 不可用', 'PRTOWER_NO_RESUME')
     const presets = this.service('agentPresets')
@@ -689,20 +741,22 @@ export class PrTowerService {
     let handle = null
     try {
       if (presets && typeof presets.resolve === 'function') {
-        preset = await presets.resolve(settings.agentPreset || 'standard')
+        preset = await presets.resolve(effective.agentPreset || 'standard')
         if (typeof presets.acquireScope === 'function') scope = await presets.acquireScope(preset.id)
       }
       handle = await agents.resume({
         resumeSessionId: task.currentSessionId,
-        agentOptions: this.resolveAgentOptions(settings),
+        agentOptions: this.resolveAgentOptions(effective),
         setup: async (agentCtx) => {
           if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
         },
       })
+      this.runtime.handles.set(task.currentSessionId, handle)
       const agent = handle.agent
-      await this.applyRuntimePolicy(agent, task, settings)
+      await this.applyRuntimePolicy(agent, task, effective)
       return agent
     } catch (error) {
+      if (task.currentSessionId) this.runtime.handles.delete(task.currentSessionId)
       if (handle && typeof handle.dispose === 'function') {
         try { await handle.dispose() } catch { /* best effort */ }
       }
@@ -715,31 +769,56 @@ export class PrTowerService {
   /** Inspect one running task and either wait, continue it, finish it, or hand it off. */
   async reconcileTask(taskId) {
     const state = this.store.snapshot()
-    const task = state.tasks[taskId]
+    let task = state.tasks[taskId]
     if (!task || task.status !== 'running') return
     if (this.runtime.activeStarts.has(taskId)) return
-    const settings = state.settings
+    if (!task.currentSessionId) {
+      // A Host crash between promotion and Session creation leaves a task "running" with no live driver.
+      const requeued = await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current || current.status !== 'running' || current.currentSessionId) return false
+        current.status = 'queued'
+        current.phase = 'queued'
+        current.startedAt = null
+        current.roundStartedAt = null
+        current.updatedAt = nowIso(this.now())
+        return true
+      })
+      if (requeued) this.warn(`task ${taskId} had no Session after an interruption; requeued it`)
+      return
+    }
+    let settings = state.settings
     const agents = this.service('agents')
     if (!agents || typeof agents.get !== 'function') return
-    let agent = task.currentSessionId ? agents.get(task.currentSessionId) : undefined
+    let agent = agents.get(task.currentSessionId)
     if (!agent) {
-      if (!task.currentSessionId) return
+      const expectedSessionId = task.currentSessionId
       try {
         agent = await this.resumeAgent(task, settings)
-        this.info(`resumed session ${task.currentSessionId} for task ${taskId}`)
+        this.info(`resumed session ${expectedSessionId} for task ${taskId}`)
       } catch (error) {
         // The session could not be resumed: continue in a new session if handoff budget permits.
         await this.handoffTask(taskId, null, '', null, { recoveryError: safeMessage(error, 500) })
         return
       }
+      // Cancellation or retry may have happened while resumeAgent was awaiting the Host.
+      const fresh = this.store.snapshot().tasks[taskId]
+      if (!fresh || fresh.status !== 'running' || fresh.currentSessionId !== expectedSessionId) {
+        await this.disposeAgent(expectedSessionId)
+        return
+      }
+      task = fresh
+      settings = this.store.snapshot().settings
     }
+    const effective = this.effectiveSettings(task, settings)
     const now = this.now()
     if (agent.status === 'running') {
       const started = Date.parse(task.roundStartedAt || task.updatedAt || '')
-      const timeoutMs = (settings.roundTimeoutMinutes || 30) * 60 * 1000
+      const timeoutMinutes = effective.roundTimeoutMinutes || 30
+      const timeoutMs = timeoutMinutes * 60 * 1000
       if (Number.isFinite(started) && now - started > timeoutMs) {
         try { agent.cancel?.({ kind: 'hook', reason: 'pr-tower round timeout' }) } catch { /* cancellation is best effort */ }
-        await this.failTask(taskId, `第 ${task.roundsUsed} 轮超过 ${settings.roundTimeoutMinutes} 分钟未完成，插件已取消该轮；可点击重试。`)
+        await this.failTask(taskId, `第 ${task.roundsUsed} 轮超过 ${timeoutMinutes} 分钟未完成，插件已取消该轮；可点击重试。`)
       }
       return
     }
@@ -748,7 +827,8 @@ export class PrTowerService {
     const signature = `${task.currentSessionId}:${events.length}:${task.roundsUsed}`
     if (this.runtime.processedIdle.get(taskId) === signature) return
     this.runtime.processedIdle.set(taskId, signature)
-    const lastText = extractLastAssistantText(events)
+    const roundStart = Number.isFinite(task.roundStartedEventCount) ? Math.max(0, task.roundStartedEventCount) : 0
+    const lastText = extractLastAssistantText(events.slice(roundStart))
     const parsed = parseAssistantStatus(lastText)
 
     if (parsed.status === 'DONE') {
@@ -759,15 +839,15 @@ export class PrTowerService {
       await this.finishTask(taskId, 'blocked', parsed.summary || 'Agent 报告需要人工处理', parsed.fixPrUrl)
       return
     }
-    const maxRounds = task.maxRounds ?? settings.maxRounds
+    const maxRounds = effective.maxRounds
     if ((task.roundsUsed || 0) >= maxRounds) {
       await this.handoffTask(taskId, agent, lastText, parsed)
       return
     }
     const nextRound = (task.roundsUsed || 0) + 1
-    const prompt = buildContinuationPrompt(task, nextRound, { ...settings, maxRounds }, {
+    const prompt = buildContinuationPrompt(task, nextRound, effective, {
       missingStatus: parsed.status === null,
-      summary: parsed.summary || task.lastSummary || '',
+      summary: parsed.summary || '',
     })
     try {
       agent.followup(makeUserMessage(prompt))
@@ -775,12 +855,16 @@ export class PrTowerService {
       await this.failTask(taskId, `发送第 ${nextRound} 轮失败：${safeMessage(error, 500)}`)
       return
     }
+    const roundStartedEventCount = typeof agent.session?.snapshotEvents === 'function'
+      ? agent.session.snapshotEvents().length
+      : 0
     const at = nowIso(now)
     await this.store.mutate(draft => {
       const current = draft.tasks[taskId]
       if (!current || current.status !== 'running') return
       current.roundsUsed = nextRound
       current.roundStartedAt = at
+      current.roundStartedEventCount = roundStartedEventCount
       current.updatedAt = at
       current.lastStatus = 'running'
       current.lastSummary = parsed.summary || current.lastSummary || ''
@@ -791,9 +875,12 @@ export class PrTowerService {
 
   async finishTask(taskId, status, summary, fixPrUrl) {
     const at = nowIso(this.now())
+    const sessionId = this.store.snapshot().tasks[taskId]?.currentSessionId
+    let changed = false
     await this.store.mutate(draft => {
       const task = draft.tasks[taskId]
       if (!task || task.status !== 'running') return
+      changed = true
       task.status = status
       task.phase = status === 'done' ? 'done' : 'blocked'
       task.summary = truncate(summary || '', 8000)
@@ -803,20 +890,25 @@ export class PrTowerService {
       task.updatedAt = at
       if (fixPrUrl) task.fixPrUrl = fixPrUrl
     })
+    if (changed) await this.disposeAgent(sessionId)
     this.info(`task ${taskId} ${status}`)
   }
 
   async failTask(taskId, message) {
     const at = nowIso(this.now())
+    const sessionId = this.store.snapshot().tasks[taskId]?.currentSessionId
+    let changed = false
     await this.store.mutate(draft => {
       const task = draft.tasks[taskId]
       if (!task || task.status !== 'running') return
+      changed = true
       task.status = 'error'
       task.phase = 'error'
       task.error = truncate(message || '未知错误', 2000)
       task.finishedAt = at
       task.updatedAt = at
     })
+    if (changed) await this.disposeAgent(sessionId)
     this.warn(`task ${taskId} failed: ${truncate(message, 500)}`)
   }
 
@@ -846,6 +938,7 @@ export class PrTowerService {
     const recoveryPart = options.recoveryError ? `会话恢复失败：${options.recoveryError}` : ''
     const recordText = structured || [summaryPart, excerptPart, recoveryPart].filter(Boolean).join('\n\n') || '（上一轮没有留下可读的交接文本）'
     const at = nowIso(this.now())
+    const oldSessionId = task.currentSessionId || null
     await this.store.mutate(draft => {
       const current = draft.tasks[taskId]
       if (!current || current.status !== 'running') return
@@ -870,6 +963,7 @@ export class PrTowerService {
         reason: options.recoveryError ? 'recovery' : 'round-limit',
       })
       if (created) this.info(`task ${taskId} handed off to session ${created.sessionId}`)
+      if (created && oldSessionId && oldSessionId !== created.sessionId) await this.disposeAgent(oldSessionId)
     } catch (error) {
       await this.failTask(taskId, `创建接力会话失败：${safeMessage(error, 800)}`)
     }
@@ -881,9 +975,12 @@ export class PrTowerService {
     if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
     if (task.status !== 'running' && task.status !== 'queued') return { cancelled: false }
     const at = nowIso(this.now())
+    const oldSessionId = task.currentSessionId || null
+    let changed = false
     await this.store.mutate(draft => {
       const current = draft.tasks[taskId]
       if (!current || (current.status !== 'running' && current.status !== 'queued')) return
+      changed = true
       current.status = 'cancelled'
       current.phase = 'cancelled'
       current.error = null
@@ -891,11 +988,13 @@ export class PrTowerService {
       current.finishedAt = at
       current.updatedAt = at
     })
-    if (task.currentSessionId) {
-      const agent = this.service('agents')?.get?.(task.currentSessionId)
+    if (!changed) return { cancelled: false }
+    if (oldSessionId) {
+      const agent = this.service('agents')?.get?.(oldSessionId)
       if (agent && typeof agent.cancel === 'function') {
         try { agent.cancel({ kind: 'user' }) } catch (error) { this.warn(`cancel agent failed: ${safeMessage(error, 200)}`) }
       }
+      await this.disposeAgent(oldSessionId)
     }
     this.runtime.processedIdle.delete(taskId)
     return { cancelled: true }
@@ -907,6 +1006,7 @@ export class PrTowerService {
     if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
     if (!RETRYABLE.has(task.status)) throw new TowerError('只有失败、阻塞或已取消的任务可以重试', 'PRTOWER_NOT_RETRYABLE')
     const at = nowIso(this.now())
+    const oldSessionId = task.currentSessionId || null
     await this.store.mutate(draft => {
       const current = draft.tasks[taskId]
       if (!current || !RETRYABLE.has(current.status)) return
@@ -918,10 +1018,12 @@ export class PrTowerService {
       current.currentSessionId = null
       current.roundsUsed = 0
       current.roundStartedAt = null
+      current.roundStartedEventCount = 0
       current.pendingKind = 'retry'
       current.retryCount = (current.retryCount || 0) + 1
       current.updatedAt = at
     })
+    if (oldSessionId) await this.disposeAgent(oldSessionId)
     this.runtime.processedIdle.delete(taskId)
     return { retried: true }
   }
@@ -930,18 +1032,36 @@ export class PrTowerService {
   async addWatch(input) {
     if (!input || typeof input !== 'object') throw new TowerError('缺少监控参数', 'PRTOWER_BAD_REQUEST')
     const repo = normalizeRepo(input.repo)
+    if (this.store.snapshot().watches.some(w => w.repo.toLowerCase() === repo.toLowerCase())) {
+      throw new TowerError('该仓库已在监控列表中', 'PRTOWER_DUPLICATE_WATCH')
+    }
     const registry = this.service('workspaceRegistry')
     if (!registry) throw new TowerError('DSH workspaceRegistry 服务不可用', 'PRTOWER_NO_WORKSPACE_REGISTRY')
-    let workspace
+    this.syncCliCommands(this.store.snapshot().settings)
+    let workspace = null
+    let candidatePath = ''
     if (typeof input.workspaceId === 'string' && input.workspaceId.trim()) {
       workspace = registry.get(input.workspaceId.trim())
       if (!workspace) throw new TowerError('所选 DSH 工作区不存在', 'PRTOWER_WORKSPACE_MISSING')
+      candidatePath = workspace.path
     } else {
-      workspace = await this.resolveWorkspace('', input.workspacePath)
+      const value = input.workspacePath
+      if (typeof value !== 'string' || !path.isAbsolute(value)) {
+        throw new TowerError('工作区目录必须是绝对路径', 'PRTOWER_WORKSPACE_INVALID')
+      }
+      candidatePath = path.resolve(value)
+      try {
+        if (!statSync(candidatePath).isDirectory()) throw new Error('not a directory')
+      } catch {
+        throw new TowerError(`目录不存在或不是文件夹：${value}`, 'PRTOWER_WORKSPACE_INVALID')
+      }
     }
-    let exists = true
-    try { await fs.access(workspace.path) } catch { exists = false }
-    if (!exists) throw new TowerError(`工作区目录不可访问：${workspace.path}`, 'PRTOWER_WORKSPACE_INVALID')
+    try {
+      await this.git.topLevel(candidatePath)
+    } catch (error) {
+      throw new TowerError(`所选目录不是可用的 Git 仓库：${safeMessage(error, 400)}`, 'PRTOWER_NOT_GIT_REPO')
+    }
+    if (!workspace) workspace = await registry.create(candidatePath)
     const branch = typeof input.branch === 'string' ? input.branch.trim() : ''
     const at = nowIso(this.now())
     const watch = {
@@ -964,10 +1084,7 @@ export class PrTowerService {
       }
       draft.watches.push(watch)
     })
-    // Kick an immediate poll in the background when the watcher is active.
-    if (this.store.snapshot().settings.enabled && !this.options.manualLoop) {
-      void this.pollAll().catch(error => this.warn(`initial poll failed: ${safeMessage(error)}`))
-    }
+    this.requestPollIfActive()
     return watch
   }
 
@@ -985,7 +1102,7 @@ export class PrTowerService {
       watch.updatedAt = at
     })
     if (!found) throw new TowerError('监控项不存在', 'PRTOWER_WATCH_MISSING')
-    if (patch.enabled === true && !this.options.manualLoop) void this.pollAll().catch(() => {})
+    if (patch.enabled === true) this.requestPollIfActive()
     return { updated: true }
   }
 
@@ -1133,7 +1250,7 @@ export class PrTowerService {
     const next = validateSettingsPatch(current, patch)
     await this.store.mutate(draft => { draft.settings = next })
     this.syncCliCommands(next)
-    if (!this.options.manualLoop && next.enabled) void this.pollAll().catch(() => {})
+    if (next.enabled) this.requestPollIfActive()
     return next
   }
 

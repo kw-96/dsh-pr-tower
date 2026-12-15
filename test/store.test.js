@@ -33,8 +33,9 @@ test('validateSettingsPatch accepts valid patches and rejects invalid values', (
     { mode: 'bad' }, { maxRounds: 0 }, { maxRounds: 201 }, { maxHandoffs: -1 }, { pollIntervalSeconds: 5 },
     { maxConcurrentTasks: 9 }, { provider: 'p' }, { reasoningEffort: 'high' }, { unknownKey: true },
     { fixBranchPrefix: '../evil' }, { ghCommand: '  ' }, { maxRounds: 1.5 },
+    { reviewPermissionPreset: 'danger-full-access' }, { reviewPermissionPreset: 'workspace-write' },
   ]) {
-    assert.throws(() => validateSettingsPatch(base, patch), /PRTOWER|必须|未知|不能为空|只能|未指定/, JSON.stringify(patch))
+    assert.throws(() => validateSettingsPatch(base, patch), /PRTOWER|必须|未知|不能为空|只能|未指定|强制/, JSON.stringify(patch))
   }
 })
 

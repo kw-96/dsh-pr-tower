@@ -27,18 +27,19 @@
    - 对每个启用的 watch 调用 `searchMergedPullRequests(repo, since-2d)`，再取候选 PR 详情（`merged`/`merged_at`/`merge_commit_sha` 等）；
    - 过滤未合并、早于 `since`、不匹配目标分支、修复分支前缀、`[PR Tower]` 标题、跳过标签、已知修复 PR；其余建立以 `repo#PR@mergeSha` 为幂等依据的 queued 任务；已跳过的可缓存为 dismissed，避免重复请求。
 4. `runTaskStart()`：
-   - `prepareWorktree()` 确认工作区是 Git 仓库、`git fetch` 并确认合并提交存在，再 `git worktree add -b <fixBranch> <stateDir>/worktrees/<repo>-<pr>-<shortSha> <mergeSha>`（重试时复用已有 worktree/branch）。
-   - `createSession()` 用配置的 Agent 预设与 `agentOptions`（provider/model/reasoningEffort）创建 DSH 会话；`attachSession` 绑定原 DSH 工作区；`workingDirectory.set` 把会话移到隔离 worktree；应用权限预设与自动同意策略；设置标题；发送初始提示。
+   - `prepareWorktree()` 确认工作区是 Git 仓库、`git fetch` 并确认合并提交存在，再 `git worktree add -b <fixBranch> <stateDir>/worktrees/<repo>-<pr>-<shortSha> <mergeSha>`（重试时复用已有 worktree/branch）。仅审查模式使用 `git worktree add --detach`，不创建任何分支。
+   - `createSession()` 用任务创建时快照的 Agent 预设与 `agentOptions`（provider/model/reasoningEffort）创建 DSH 会话；`attachSession` 绑定原 DSH 工作区；`workingDirectory.set` 把会话移到隔离 worktree；应用权限预设与自动同意策略；设置标题；发送初始提示并记录本轮起始事件数 `roundStartedEventCount`。
 5. `reconcileTask()` 在每次 tick 检查会话 Agent：
-   - Agent 不在线：尝试 `agents.resume` 恢复原会话并重新应用工作目录/权限；失败则按恢复交接处理；
+   - 任务为 running 但没有 `currentSessionId`（Host 在准备 worktree/创建会话前崩溃）：重新入队，由下一轮 `startQueued` 重新准备，不再永久卡在“准备中”；
+   - Agent 不在线：尝试 `agents.resume` 恢复原会话并重新应用工作目录/权限；若等待恢复期间任务被取消/重试，则丢弃恢复出的 Agent 且不发送任何后续消息；恢复失败则按恢复交接处理；
    - Agent 运行中超过 `roundTimeoutMinutes`：`cancel({kind:'hook'})` 并把任务标记失败；
-   - Agent 空闲：读取会话事件里最后一条非空 assistant 文本，解析 `PR_TOWER_STATUS` / `PR_TOWER_SUMMARY` / `PR_TOWER_FIX_PR` / 交接块；`DONE` 完成、`BLOCKED` 转人工、其余情况下若未到轮次上限则发送继续提示并把 `roundsUsed + 1`，到达上限则 `handoffTask()`。
+   - Agent 空闲：只扫描 `roundStartedEventCount` 之后的事件中的 assistant 文本（当前轮没有新文本时视为未输出状态，不复用上一轮状态/摘要），解析 `PR_TOWER_STATUS` / `PR_TOWER_SUMMARY` / `PR_TOWER_FIX_PR` / 交接块；`DONE` 完成、`BLOCKED` 转人工、其余情况下若未到轮次上限则发送继续提示并把 `roundsUsed + 1` 并更新 `roundStartedEventCount`，到达上限则 `handoffTask()`。
 6. `handoffTask()`：对最后一次回复中的交接块与 `GitClient.digest()`（status/log/diff stat）组合成交接记录，写入任务；在交接额度内新建会话（同一个 worktree/分支），新会话首条提示为 `buildSuccessorPrompt()`，提示新 Agent 先用 git 确认实际状态再继续；额度用尽则标记 blocked。
-7. 取消与重试：取消会中止当前 Agent 并把任务标为 cancelled；重试把 error/blocked/cancelled 任务重新入队，使用新会话、同一 worktree 继续，并携带上一轮摘要与 Git 摘要。失败的任务保留 worktree 与分支供人工检查。
+7. 取消与重试：取消会中止当前 Agent、标记 cancelled 并释放 Agent 句柄；重试把 error/blocked/cancelled 任务重新入队，使用新会话、同一 worktree 继续，并携带上一轮摘要与 Git 摘要。失败的任务保留 worktree 与分支供人工检查。`finishTask` / `failTask` / 取消 / 接力时都会 `disposeAgent()` 释放旧句柄，持久化的会话仍可由 DSH 重新恢复打开；服务停止时同样释放全部句柄。
 
 ## 持久化状态
 
-`state.json` 顶层字段：`version`、`settings`、`watches[]`、`tasks{}`、`dismissed{}`、`cache.repos`、`runtime`。任务记录保存 PR 元数据、隔离 worktree/分支、会话 id 链、当前会话、轮次/接力/重试计数、任务创建时的 `maxRounds`/`maxHandoffs` 预算快照、最近摘要、结果摘要、错误、交接记录与修复 PR URL。插件状态只包含非敏感元数据；不保存 token。
+`state.json` 顶层字段：`version`、`settings`、`watches[]`、`tasks{}`、`dismissed{}`、`cache.repos`、`runtime`。任务记录保存 PR 元数据、隔离 worktree/分支（仅审查模式 `fixBranch` 为 `null`）、会话 id 链、当前会话、轮次/接力/重试计数、`roundStartedEventCount`、最近摘要、结果摘要、错误、交接记录与修复 PR URL；同时快照创建时的 `maxRounds`/`maxHandoffs`、`agentPreset`、`permissionPreset`、`reviewPermissionPreset`、`provider`/`model`/`reasoningEffort`、`autoApprove`、`roundTimeoutMinutes`，保证任务执行期间不受全局设置修改影响。插件状态只包含非敏感元数据；不保存 token。
 
 `StateStore.mutate(fn)` 在深拷贝草稿上执行变更，成功写入临时文件并 `rename` 原子替换后才发布内存状态；所有写操作串行，失败不会破坏上一次已提交状态。
 
@@ -51,9 +52,11 @@
 ## 安全边界
 
 - **凭证**：`GhClient` 调用 `gh` 时使用清理后的环境（去除 `DSH_*` 及名字含 `KEY/PASSWORD/SECRET/TOKEN` 的变量），凭据只来自 `gh` 自己的配置/keyring。
-- **只读模式**：`mode === 'review'` 的任务在创建/恢复会话时强制使用 `reviewPermissionPreset`（默认 `read-only`），提示同时禁止文件/Git/GitHub 写操作；检查模式在任务创建时固定，不能在 prompt 中改变。
+- **只读模式**：`mode === 'review'` 的任务在创建/恢复会话时强制使用 `read-only` 预设（设置校验拒绝任何其他 `reviewPermissionPreset` 值，UI 不再提供可放宽的选择），提示同时禁止文件/Git/GitHub 写操作；使用 detached HEAD worktree，不创建分支；模式在任务创建时固定，不能在 prompt 中改变。
 - **修复边界**：提示禁止推送目标分支、force push、合并 PR、开启自动合并；分支名由插件预创建（`fixBranchPrefix`），修复 PR 必须 Draft。没有调用 `ctx.forge.merge` 或 `gh pr merge` 的路径。
 - **防自循环**：分支前缀、标题前缀、跳过标签、已知修复 PR URL 四重过滤。
+- **监控前置校验**：`addWatch` 先校验重复仓库与目录确实为 Git 仓库，通过后才调用 `workspaceRegistry.create`，失败不产生孤儿 DSH 工作区。
+- **轮询调度**：`pollAll()` 自身维护 `lastPollAttempt`；`addWatch`、重新启用监控、保存设置统一走 `requestPollIfActive()`（仅在总开关和至少一个监控启用时触发），避免定时器与手动/配置操作造成紧邻的重复 GitHub 请求。
 - **模型可见内容**：交接摘要、轮次提示、PR 元数据全部写入会话 user 消息（落在 Session log 中）；插件自有状态仅是调度缓存。Agent 的最终状态是显式协议行，缺失按继续处理并在下一轮提醒。
 - **超时与上限**：轮次数、接力次数、并发数、单轮超时、轮询区间都有硬边界；任务预算在创建时快照，后续修改全局设置不影响已存在的任务。
 
