@@ -47,6 +47,14 @@
 
 `registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error } }`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
 
+### Client 交互约定（0.1.2）
+
+- 任务页签先按状态分组（active = queued/running；attention = blocked/error；done；cancelled），提供分组计数筛选与多关键词 AND 搜索；筛选结果为空时显示清除筛选入口。
+- 时间戳统一由 `relativeTime()` 渲染为相对时间，并通过 `title` 提供完整本地时间；路径由 `shortPath()` 省略为最后两级并在 `title` 保留原路径。
+- 所有确认操作由 `confirmState` 驱动同一个 `role="alertdialog"`、`aria-modal="true"` 的居中模态框；遮罩点击与 Esc 取消，初始焦点在取消按钮。设置页通过归一化比较 `draft` 与已保存 `settings` 得到 `settingsDirty`；未保存时页脚显示警告并启用保存，带脏状态切换页签需经过确认（继续编辑 / 放弃并离开）。
+- 添加仓库表单禁用已监控仓库、显示已选择摘要与禁用原因；清空搜索提供独立按钮。空监控列表提供 CTA 与三步前置条件；监控卡片可把仓库名写入任务搜索并跳到任务页签。
+- 顶部状态在启用但无 enabled watch 时显示“未监控”；全部暂停时显示横幅；`runtime.lastPollError` 显示为带“立即轮询/重试”按钮的全局错误横幅。
+
 `catalog` 优先调用 `modelController.catalog()`；当 Web 组合省略 settings/model controller 或返回空组时，退回直接读取 `llm.listProviders()` / `listModels()` / `resolveModelInfo()` 组装 provider 分组与推理强度列表。
 
 ## 安全边界

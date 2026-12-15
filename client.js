@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
       'status.running': '运行中',
       'status.idle': '待命',
       'status.disabled': '已停用',
+      'status.noWatches': '未监控',
       'status.queued': '排队中',
       'status.preparing': '准备中',
       'status.done': '已完成',
@@ -49,6 +50,8 @@ window.__ModuleLoader__.load({
       'header.githubReady': 'GitHub CLI 就绪',
       'header.githubMissing': 'GitHub CLI 未就绪',
       'header.queued': '排队 {n}',
+      'header.pollError': '最近轮询失败：{message}',
+      'header.allPausedHint': '所有监控均已暂停，不会轮询新 PR。在“监控仓库”页恢复或添加监控后才会继续。',
       'monitor.addWatch': '添加监控仓库',
       'monitor.repo': 'GitHub 仓库',
       'monitor.repoSearch': '搜索仓库…',
@@ -76,6 +79,16 @@ window.__ModuleLoader__.load({
       'monitor.removeConfirm': '确认移除对 {repo} 的监控？已有任务与会话不会被删除。',
       'monitor.watchAdded': '监控已添加；首次扫描会跳过此前合入的历史 PR。',
       'monitor.watchRemoved': '监控已移除',
+      'monitor.selectedRepo': '已选择：{repo}',
+      'monitor.alreadyWatched': '已监控',
+      'monitor.addDisabledHint': '请选择仓库和工作区后再添加。',
+      'monitor.addDisabledDirHint': '请输入本地目录的绝对路径后再添加。',
+      'monitor.clearFilter': '清除仓库搜索',
+      'monitor.viewTasks': '查看任务',
+      'monitor.emptyCta': '添加第一个监控仓库',
+      'monitor.emptyStep1': '宿主机已登录 gh CLI，并能访问目标 GitHub 仓库；',
+      'monitor.emptyStep2': '本地目录是一个带 origin 远端的 Git 仓库；',
+      'monitor.emptyStep3': 'PR 合入后自动在隔离 worktree 新建会话并开始审查。',
       'monitor.branchFilter': '目标分支：{branch}',
       'monitor.allBranches': '所有目标分支',
       'monitor.ghMissingHint': 'GitHub CLI 未就绪：{message}。请先在 DSH 宿主机上执行 gh auth login（或配置 ghCommand 绝对路径）。',
@@ -89,6 +102,7 @@ window.__ModuleLoader__.load({
       'tasks.cancel': '取消任务',
       'tasks.cancelConfirm': '确认取消这个任务？正在运行的一轮会被中止，已有工作区保留。',
       'tasks.cancelDone': '任务已取消',
+      'tasks.keepTask': '保留任务',
       'tasks.retryDone': '任务已重新排队',
       'tasks.fixPr': '修复 PR',
       'tasks.summary': '结果摘要',
@@ -101,6 +115,18 @@ window.__ModuleLoader__.load({
       'tasks.mergeShort': '合入',
       'tasks.mode': '模式：{mode}',
       'tasks.workspace': '工作区：{path}',
+      'tasks.updatedAt': '更新于 {time}',
+      'tasks.worktreeLabel': '隔离工作区',
+      'tasks.searchPlaceholder': '搜索 PR 编号、标题、仓库或摘要…',
+      'tasks.clearSearch': '清除搜索',
+      'tasks.filter.all': '全部',
+      'tasks.filter.active': '进行中',
+      'tasks.filter.attention': '需处理',
+      'tasks.filter.done': '已完成',
+      'tasks.filter.cancelled': '已取消',
+      'tasks.noMatch': '没有符合条件的任务',
+      'tasks.noMatchHint': '尝试更换状态筛选或清除搜索关键词。',
+      'tasks.clearFilters': '清除筛选',
       'settings.title': '运行设置',
       'settings.enabled': '启用 PR 防护塔后台监测',
       'settings.enabledHint': '关闭后不再轮询新 PR，也不会启动排队任务；已在运行的会话仍会被跟踪。',
@@ -132,6 +158,23 @@ window.__ModuleLoader__.load({
       'settings.permissionHint': 'danger-full-access + 自动同意可以让无人值守的修复、测试、push 与 gh 命令顺利运行，但等于把宿主机交给 Agent；不信任的仓库请用仅审查模式。',
       'settings.reviewPermissionPreset': '审查模式权限预设（只读）',
       'settings.reviewPermissionLocked': '仅审查模式强制使用 read-only 预设，不可放宽。',
+      'settings.unsaved': '有未保存的更改',
+      'settings.unsavedHint': '保存后才会生效。',
+      'settings.unsavedConfirm': '有未保存的设置更改，离开此页签后这些修改会丢失。',
+      'settings.discardAndLeave': '放弃更改并离开',
+      'settings.keepEditing': '继续编辑',
+      'settings.maxConcurrentHint': '同时运行的任务数量（1–5）',
+      'permission.read-only.name': '只读（read-only）',
+      'permission.read-only.desc': '只能读取与分析，不修改文件、分支或 GitHub。',
+      'permission.workspace-write.name': '工作区可写（workspace-write）',
+      'permission.workspace-write.desc': '可在受限工作区沙箱内改文件；push、gh 或 worktree Git 元数据写入可能失败。',
+      'permission.danger-full-access.name': '完全访问（danger-full-access）',
+      'permission.danger-full-access.desc': '可运行测试、git push 与 gh，但拥有宿主机完整权限；仅用于可信仓库。',
+      'preset.standard': '标准（standard）',
+      'preset.chat': '对话（chat）',
+      'preset.ptc': 'PTC 工具编程（ptc）',
+      'preset.minimal': '极简（minimal）',
+      'preset.cordis': 'Cordis 开发（cordis）',
       'settings.titlePrefix': '会话标题前缀',
       'settings.fixBranchPrefix': '修复分支前缀',
       'settings.skipLabel': '跳过标签（带此标签的 PR 不触发）',
@@ -153,6 +196,9 @@ window.__ModuleLoader__.load({
       'misc.danger': '危险操作',
       'misc.serviceMissing': '当前 DSH 组合缺少服务：{services}',
       'time.justNow': '刚刚',
+      'time.minutesAgo': '{n} 分钟前',
+      'time.hoursAgo': '{n} 小时前',
+      'time.daysAgo': '{n} 天前',
     }
     const en = {
       'panel.title': 'PR Tower',
@@ -177,6 +223,7 @@ window.__ModuleLoader__.load({
       'status.running': 'Running',
       'status.idle': 'Idle',
       'status.disabled': 'Disabled',
+      'status.noWatches': 'Not watching',
       'status.queued': 'Queued',
       'status.preparing': 'Preparing',
       'status.done': 'Done',
@@ -189,6 +236,8 @@ window.__ModuleLoader__.load({
       'header.githubReady': 'GitHub CLI ready',
       'header.githubMissing': 'GitHub CLI not ready',
       'header.queued': 'Queued {n}',
+      'header.pollError': 'Last poll failed: {message}',
+      'header.allPausedHint': 'All watches are paused, so no new PRs are polled. Resume or add a watch on the “Watched repos” tab.',
       'monitor.addWatch': 'Add a repository',
       'monitor.repo': 'GitHub repository',
       'monitor.repoSearch': 'Filter repositories…',
@@ -216,6 +265,16 @@ window.__ModuleLoader__.load({
       'monitor.removeConfirm': 'Remove the watch for {repo}? Existing tasks and Sessions are kept.',
       'monitor.watchAdded': 'Watch added; the first scan skips PRs merged before now.',
       'monitor.watchRemoved': 'Watch removed',
+      'monitor.selectedRepo': 'Selected: {repo}',
+      'monitor.alreadyWatched': 'Watched',
+      'monitor.addDisabledHint': 'Choose a repository and a workspace to add it.',
+      'monitor.addDisabledDirHint': 'Enter an absolute local directory path to add it.',
+      'monitor.clearFilter': 'Clear repository search',
+      'monitor.viewTasks': 'View tasks',
+      'monitor.emptyCta': 'Add your first repository',
+      'monitor.emptyStep1': 'The host is signed in to gh CLI and can access the target GitHub repository;',
+      'monitor.emptyStep2': 'The local directory is a Git repository with an origin remote;',
+      'monitor.emptyStep3': 'Merged PRs automatically start a Session in an isolated worktree.',
       'monitor.branchFilter': 'Base branch: {branch}',
       'monitor.allBranches': 'All base branches',
       'monitor.ghMissingHint': 'GitHub CLI is not ready: {message}. Run gh auth login on the DSH host (or set an absolute ghCommand path).',
@@ -229,6 +288,7 @@ window.__ModuleLoader__.load({
       'tasks.cancel': 'Cancel task',
       'tasks.cancelConfirm': 'Cancel this task? The current round is aborted; the worktree is kept.',
       'tasks.cancelDone': 'Task cancelled',
+      'tasks.keepTask': 'Keep task',
       'tasks.retryDone': 'Task queued again',
       'tasks.fixPr': 'Fix PR',
       'tasks.summary': 'Result summary',
@@ -241,6 +301,18 @@ window.__ModuleLoader__.load({
       'tasks.mergeShort': 'merge',
       'tasks.mode': 'Mode: {mode}',
       'tasks.workspace': 'Workspace: {path}',
+      'tasks.updatedAt': 'Updated {time}',
+      'tasks.worktreeLabel': 'Isolated worktree',
+      'tasks.searchPlaceholder': 'Search PR number, title, repo, or summary…',
+      'tasks.clearSearch': 'Clear search',
+      'tasks.filter.all': 'All',
+      'tasks.filter.active': 'Active',
+      'tasks.filter.attention': 'Attention',
+      'tasks.filter.done': 'Done',
+      'tasks.filter.cancelled': 'Cancelled',
+      'tasks.noMatch': 'No tasks match the current filters',
+      'tasks.noMatchHint': 'Try a different status filter or clear the search query.',
+      'tasks.clearFilters': 'Clear filters',
       'settings.title': 'Runtime settings',
       'settings.enabled': 'Enable the PR Tower background watcher',
       'settings.enabledHint': 'When off, no new PRs are polled and no queued tasks start; running Sessions are still tracked.',
@@ -272,6 +344,23 @@ window.__ModuleLoader__.load({
       'settings.permissionHint': 'danger-full-access plus auto-approve lets unattended fixes, tests, push, and gh run, but gives the Agent full host access. Use review-only for untrusted repositories.',
       'settings.reviewPermissionPreset': 'Review permission preset (read-only)',
       'settings.reviewPermissionLocked': 'Review-only mode is locked to the read-only preset.',
+      'settings.unsaved': 'Unsaved changes',
+      'settings.unsavedHint': 'Save to apply these changes.',
+      'settings.unsavedConfirm': 'You have unsaved settings changes. Leaving this tab will discard them.',
+      'settings.discardAndLeave': 'Discard and leave',
+      'settings.keepEditing': 'Keep editing',
+      'settings.maxConcurrentHint': 'Number of tasks running at once (1–5)',
+      'permission.read-only.name': 'Read only (read-only)',
+      'permission.read-only.desc': 'Inspect and analyze only; no files, branches, or GitHub changes.',
+      'permission.workspace-write.name': 'Workspace write (workspace-write)',
+      'permission.workspace-write.desc': 'Can edit files inside a restricted workspace sandbox; push, gh, or worktree Git metadata writes may fail.',
+      'permission.danger-full-access.name': 'Full access (danger-full-access)',
+      'permission.danger-full-access.desc': 'Can run tests, git push, and gh with full host access; trusted repositories only.',
+      'preset.standard': 'Standard (standard)',
+      'preset.chat': 'Chat (chat)',
+      'preset.ptc': 'PTC tool programming (ptc)',
+      'preset.minimal': 'Minimal (minimal)',
+      'preset.cordis': 'Cordis development (cordis)',
       'settings.titlePrefix': 'Session title prefix',
       'settings.fixBranchPrefix': 'Fix branch prefix',
       'settings.skipLabel': 'Skip label (PRs with this label are ignored)',
@@ -293,6 +382,9 @@ window.__ModuleLoader__.load({
       'misc.danger': 'Dangerous action',
       'misc.serviceMissing': 'This DSH composition is missing services: {services}',
       'time.justNow': 'just now',
+      'time.minutesAgo': '{n}m ago',
+      'time.hoursAgo': '{n}h ago',
+      'time.daysAgo': '{n}d ago',
     }
 
     const CSS = `
@@ -333,7 +425,7 @@ window.__ModuleLoader__.load({
 .prt-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:18px 20px;margin-bottom:12px}
 .prt-cardHead{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .prt-repo{font-weight:650;font-size:15px;overflow-wrap:anywhere}
-.prt-path{font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;margin-top:2px}
+.prt-path{font-size:12px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;min-width:0}
 .prt-meta{font-size:12px;color:var(--dsw-alias-label-secondary);display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}
 .prt-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .prt-row--between{justify-content:space-between}
@@ -355,6 +447,21 @@ window.__ModuleLoader__.load({
 .prt-repoOpt{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;box-sizing:border-box;border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;text-align:left;padding:7px 9px;border-radius:6px;cursor:pointer}
 .prt-repoOpt:hover{background:var(--dsw-alias-bg-layer-2)}
 .prt-repoOpt[aria-pressed="true"]{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);color:var(--dsw-alias-brand-primary)}
+.prt-repoOpt:disabled{opacity:.55;cursor:not-allowed}
+.prt-repoOpt:disabled:hover{background:transparent}
+.prt-searchWrap{display:flex;gap:6px;align-items:center;margin-top:6px}
+.prt-searchWrap .prt-input{flex:1;min-width:0}
+.prt-selected{margin-top:6px;font-size:12px;font-weight:600;color:var(--dsw-alias-brand-primary);overflow-wrap:anywhere}
+.prt-emptySteps{text-align:left;display:inline-block;margin:16px auto 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.9}
+.prt-emptyActions{margin-top:16px}
+.prt-taskTools{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;margin-bottom:14px}
+.prt-filterRow{display:flex;gap:6px;flex-wrap:wrap}
+.prt-chip{appearance:none;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);height:30px;padding:0 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap}
+.prt-chip:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary)}
+.prt-chip--active{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 38%,transparent);color:var(--dsw-alias-brand-primary)}
+.prt-chip .prt-count{background:var(--dsw-alias-bg-layer-2)}
+.prt-taskSearch{display:flex;gap:6px;align-items:center;flex:1 1 280px;max-width:460px;min-width:220px}
+.prt-taskSearch .prt-input{flex:1;min-width:0}
 .prt-repoOptDesc{font-size:11px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .prt-empty{text-align:center;padding:44px 20px;border:1px dashed var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
 .prt-emptyTitle{font-size:15px;font-weight:650;margin-bottom:6px}
@@ -378,7 +485,13 @@ window.__ModuleLoader__.load({
 .prt-switch[aria-checked="true"]{background:var(--dsw-alias-brand-primary)}
 .prt-switch[aria-checked="true"]::after{left:19px}
 .prt-switch:disabled{opacity:.5;cursor:not-allowed}
-.prt-footerBar{position:sticky;bottom:0;display:flex;justify-content:flex-end;gap:8px;align-items:center;padding:12px 0 0;margin-top:16px}
+.prt-footerBar{position:sticky;bottom:0;display:flex;justify-content:flex-end;gap:8px;align-items:center;padding:12px 0;margin-top:16px;background:var(--dsw-alias-bg-base);border-top:1px solid var(--dsw-alias-border-l1)}
+.prt-footerBar .prt-pill{margin-right:auto}
+.prt-modalBackdrop{position:fixed;inset:0;z-index:1000;background:color-mix(in srgb,var(--dsw-alias-bg-base) 72%,transparent);display:flex;align-items:center;justify-content:center;padding:24px;backdrop-filter:blur(2px)}
+.prt-modal{width:min(480px,100%);box-sizing:border-box;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l2);border-radius:14px;padding:20px;box-shadow:0 18px 48px color-mix(in srgb,var(--dsw-alias-bg-base) 55%,transparent)}
+.prt-modalTitle{font-size:16px;font-weight:650;margin-bottom:8px}
+.prt-modalText{font-size:13px;color:var(--dsw-alias-label-secondary);line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.prt-modalActions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px;flex-wrap:wrap}
 .prt-spinner{width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;display:inline-block;animation:prt-spin .8s linear infinite}
 @keyframes prt-spin{to{transform:rotate(360deg)}}
 .prt-svg{display:block;flex:none}
@@ -403,6 +516,66 @@ window.__ModuleLoader__.load({
     function tpl(t, key, vars) {
       const value = t(key)
       return formatText(value === undefined || value === null ? key : value, vars)
+    }
+
+    const PERMISSION_NAME_KEYS = {
+      'read-only': 'permission.read-only.name',
+      'workspace-write': 'permission.workspace-write.name',
+      'danger-full-access': 'permission.danger-full-access.name',
+    }
+    const PERMISSION_DESC_KEYS = {
+      'read-only': 'permission.read-only.desc',
+      'workspace-write': 'permission.workspace-write.desc',
+      'danger-full-access': 'permission.danger-full-access.desc',
+    }
+    const AGENT_PRESET_KEYS = {
+      standard: 'preset.standard',
+      chat: 'preset.chat',
+      ptc: 'preset.ptc',
+      minimal: 'preset.minimal',
+      cordis: 'preset.cordis',
+    }
+
+    function friendlyPermission(value, fallback, t) {
+      const key = PERMISSION_NAME_KEYS[value]
+      return key ? t(key) : (fallback || value)
+    }
+
+    function permissionDescription(value, fallback, t) {
+      const key = PERMISSION_DESC_KEYS[value]
+      return key ? t(key) : fallback
+    }
+
+    function friendlyAgentPreset(id, fallback, t) {
+      const key = AGENT_PRESET_KEYS[id]
+      return key ? t(key) : (fallback || id)
+    }
+
+    function fullTime(value) {
+      if (!value) return ''
+      const date = new Date(value)
+      return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+    }
+
+    function relativeTime(value, t) {
+      if (!value) return t('common.never')
+      const time = Date.parse(value)
+      if (!Number.isFinite(time)) return String(value)
+      const diff = Math.max(0, Date.now() - time)
+      if (diff < 45 * 1000) return t('time.justNow')
+      const minutes = Math.floor(diff / 60000)
+      if (minutes < 60) return tpl(t, 'time.minutesAgo', { n: Math.max(1, minutes) })
+      const hours = Math.floor(minutes / 60)
+      if (hours < 24) return tpl(t, 'time.hoursAgo', { n: hours })
+      return tpl(t, 'time.daysAgo', { n: Math.floor(hours / 24) })
+    }
+
+    function shortPath(value) {
+      const text = String(value || '')
+      if (!text) return ''
+      const parts = text.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean)
+      if (parts.length <= 2) return text
+      return '…/' + parts.slice(-2).join('/')
     }
 
     function Mark() {
@@ -484,6 +657,8 @@ window.__ModuleLoader__.load({
       const [confirmState, setConfirmState] = useState(null)
       const [loadError, setLoadError] = useState(null)
       const [bootKey, setBootKey] = useState(0)
+      const [taskFilter, setTaskFilter] = useState('all')
+      const [taskQuery, setTaskQuery] = useState('')
       const aliveRef = useRef(true)
       const snapRef = useRef(null)
       snapRef.current = snap
@@ -579,6 +754,15 @@ window.__ModuleLoader__.load({
         await current.onConfirm()
       }, [confirmState])
 
+      useEffect(() => {
+        if (!confirmState || typeof window === 'undefined') return undefined
+        const onKeyDown = event => {
+          if (event.key === 'Escape') setConfirmState(null)
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [confirmState])
+
       // ---- Monitor tab ----
       const repos = useMemo(() => (snap && snap.repos && Array.isArray(snap.repos.items)) ? snap.repos.items : [], [snap])
       const filteredRepos = useMemo(() => {
@@ -586,6 +770,18 @@ window.__ModuleLoader__.load({
         return (q ? repos.filter(r => (r.fullName + ' ' + (r.description || '')).toLowerCase().includes(q)) : repos).slice(0, 80)
       }, [repos, repoFilter])
       const watchedRepos = useMemo(() => new Set((snap && snap.watches ? snap.watches : []).map(w => String(w.repo).toLowerCase())), [snap])
+      const settingsDirty = useMemo(() => {
+        if (!snap || !draft) return false
+        const coerce = value => value ? ({
+          ...value,
+          pollIntervalSeconds: Number(value.pollIntervalSeconds),
+          maxRounds: Number(value.maxRounds),
+          maxHandoffs: Number(value.maxHandoffs),
+          maxConcurrentTasks: Number(value.maxConcurrentTasks),
+          roundTimeoutMinutes: Number(value.roundTimeoutMinutes),
+        }) : null
+        return JSON.stringify(coerce(draft)) !== JSON.stringify(coerce(snap.settings))
+      }, [snap, draft])
 
       const openAdd = useCallback(() => {
         setShowAdd(true)
@@ -623,7 +819,10 @@ window.__ModuleLoader__.load({
 
       const removeWatch = useCallback((watch) => {
         setConfirmState({
+          title: t('monitor.removeWatch'),
           text: tpl(t, 'monitor.removeConfirm', { repo: watch.repo }),
+          yesLabel: t('common.remove'),
+          noLabel: t('common.cancel'),
           onConfirm: async () => {
             const res = await api.call('removeWatch', { id: watch.id })
             if (!res.ok) { notify('err', res.message || t('common.failed')); return }
@@ -641,11 +840,12 @@ window.__ModuleLoader__.load({
       const currentModel = currentModels.find(m => m.id === draft?.model) || null
       const reasoningEfforts = currentModel && currentModel.reasoning && Array.isArray(currentModel.reasoning.efforts) ? currentModel.reasoning.efforts : []
       const permissionOptions = (catalog && Array.isArray(catalog.permissionPresets) && catalog.permissionPresets.length > 0)
-        ? catalog.permissionPresets.map(p => ({ value: p.value, label: p.name || p.value }))
+        ? catalog.permissionPresets.map(p => ({ value: p.value, label: friendlyPermission(p.value, p.name || p.value, t) }))
         : [{ value: 'danger-full-access', label: 'danger-full-access' }, { value: 'workspace-write', label: 'workspace-write' }, { value: 'read-only', label: 'read-only' }]
+          .map(p => ({ value: p.value, label: friendlyPermission(p.value, p.label, t) }))
       const agentPresetOptions = (catalog && Array.isArray(catalog.agentPresets) && catalog.agentPresets.length > 0)
-        ? catalog.agentPresets.map(p => ({ value: p.id, label: p.name || p.id }))
-        : [{ value: 'standard', label: 'standard' }]
+        ? catalog.agentPresets.map(p => ({ value: p.id, label: friendlyAgentPreset(p.id, p.name || p.id, t) }))
+        : [{ value: 'standard', label: friendlyAgentPreset('standard', 'standard', t) }]
 
       const patchDraft = useCallback((patch) => setDraft(prev => prev ? { ...prev, ...patch } : prev), [])
 
@@ -681,7 +881,10 @@ window.__ModuleLoader__.load({
 
       const cancelTask = useCallback((task) => {
         setConfirmState({
+          title: t('tasks.cancel'),
           text: t('tasks.cancelConfirm'),
+          yesLabel: t('tasks.cancel'),
+          noLabel: t('tasks.keepTask'),
           onConfirm: async () => {
             const res = await api.call('cancelTask', { id: task.id })
             if (!res.ok) { notify('err', res.message || t('common.failed')); return }
@@ -720,8 +923,11 @@ window.__ModuleLoader__.load({
       const queuedCount = tasks.filter(task => task.status === 'queued').length
       const maxRounds = Number(settings.maxRounds) || 50
       const maxHandoffs = Number(settings.maxHandoffs) || 0
-      const headerTone = !enabled ? 'dim' : (runtime.polling || runningCount > 0) ? 'brand' : 'ok'
-      const headerLabel = !enabled ? t('status.disabled') : (runtime.polling || runningCount > 0) ? t('status.running') : t('status.idle')
+      const enabledWatches = watches.filter(watch => watch.enabled).length
+      const noActiveWatch = enabled && enabledWatches === 0
+      const allPaused = enabled && watches.length > 0 && enabledWatches === 0
+      const headerTone = !enabled ? 'dim' : noActiveWatch ? 'warn' : (runtime.polling || runningCount > 0) ? 'brand' : 'ok'
+      const headerLabel = !enabled ? t('status.disabled') : noActiveWatch ? t('status.noWatches') : (runtime.polling || runningCount > 0) ? t('status.running') : t('status.idle')
       const missingServices = []
       if (runtime.services) {
         for (const [key, present] of Object.entries(runtime.services)) if (present === false) missingServices.push(key)
@@ -733,6 +939,11 @@ window.__ModuleLoader__.load({
           h('span', null, banner.text),
           h('button', { type: 'button', className: 'prt-x', 'aria-label': t('common.close'), onClick: () => setBanner(null) }, '×'))
       }
+
+      const addBlocked = busy === 'addWatch' || !repoChoice || !workspaceChoice || (workspaceChoice === '__dir__' && !dirValue.trim())
+      const addHint = !repoChoice || !workspaceChoice
+        ? t('monitor.addDisabledHint')
+        : (workspaceChoice === '__dir__' && !dirValue.trim() ? t('monitor.addDisabledDirHint') : '')
 
       const renderMonitor = () => h('div', null,
         runtime.githubAuth && runtime.githubAuth.ready === false
@@ -749,19 +960,25 @@ window.__ModuleLoader__.load({
           h('div', { className: 'prt-formGrid' },
             h('div', { className: 'prt-field prt-field--full' },
               h('span', { className: 'prt-label' }, t('monitor.repo')),
-              h('input', { className: 'prt-input', value: repoFilter, placeholder: t('monitor.repoSearch'), onChange: event => setRepoFilter(event.target.value), 'aria-label': t('monitor.repoSearch') }),
+              h('div', { className: 'prt-searchWrap' },
+                h('input', { className: 'prt-input', value: repoFilter, placeholder: t('monitor.repoSearch'), onChange: event => setRepoFilter(event.target.value), 'aria-label': t('monitor.repoSearch') }),
+                repoFilter ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost', onClick: () => setRepoFilter(''), 'aria-label': t('monitor.clearFilter') }, '×') : null),
               h('div', { className: 'prt-repoList' },
                 (snap.repos && snap.repos.fetchedAt === null)
                   ? h('div', { className: 'prt-muted prt-small', style: { padding: '10px' } }, t('monitor.reposLoading'))
                   : filteredRepos.length === 0
                     ? h('div', { className: 'prt-muted prt-small', style: { padding: '10px' } }, t('monitor.repoEmpty'))
-                    : filteredRepos.map(repo => h('button', {
-                      key: repo.fullName, type: 'button', className: 'prt-repoOpt', 'aria-pressed': repoChoice === repo.fullName ? 'true' : 'false',
-                      onClick: () => setRepoChoice(repo.fullName),
-                    }, h('span', { style: { minWidth: 0 } },
-                      h('span', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, repo.fullName),
-                      repo.description ? h('span', { className: 'prt-repoOptDesc', style: { display: 'block' } }, repo.description) : null),
-                    watchedRepos.has(String(repo.fullName).toLowerCase()) ? h('span', { className: 'prt-pill prt-pill--dim' }, t('monitor.watchEnabled')) : null))),
+                    : filteredRepos.map(repo => {
+                      const watched = watchedRepos.has(String(repo.fullName).toLowerCase())
+                      return h('button', {
+                        key: repo.fullName, type: 'button', className: 'prt-repoOpt', 'aria-pressed': repoChoice === repo.fullName ? 'true' : 'false',
+                        disabled: watched, onClick: () => { if (!watched) setRepoChoice(repo.fullName) },
+                      }, h('span', { style: { minWidth: 0 } },
+                        h('span', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, repo.fullName),
+                        repo.description ? h('span', { className: 'prt-repoOptDesc', style: { display: 'block' } }, repo.description) : null),
+                      watched ? h('span', { className: 'prt-pill prt-pill--dim' }, t('monitor.alreadyWatched')) : null)
+                    })),
+              repoChoice ? h('div', { className: 'prt-selected' }, tpl(t, 'monitor.selectedRepo', { repo: repoChoice })) : null,
               snap.repos && snap.repos.error ? h('span', { className: 'prt-errText' }, snap.repos.error) : null),
             selectField(t('monitor.workspace'), workspaceChoice, setWorkspaceChoice, [
               { value: '', label: t('monitor.workspacePlaceholder') },
@@ -775,26 +992,34 @@ window.__ModuleLoader__.load({
               h('span', { className: 'prt-label' }, t('monitor.branch')),
               h('input', { className: 'prt-input', value: branchValue, placeholder: t('monitor.branchPlaceholder'), onChange: event => setBranchValue(event.target.value) })),
             h('div', { className: 'prt-row prt-field--full', style: { justifyContent: 'flex-end' } },
+              addHint ? h('span', { className: 'prt-hint', style: { marginRight: 'auto' } }, addHint) : null,
               h('button', { type: 'button', className: 'prt-btn', onClick: () => setShowAdd(false) }, t('common.close')),
-              h('button', { type: 'button', className: 'prt-btn prt-btn--primary', disabled: busy === 'addWatch' || !repoChoice || !workspaceChoice || (workspaceChoice === '__dir__' && !dirValue.trim()), onClick: addWatch },
+              h('button', { type: 'button', className: 'prt-btn prt-btn--primary', disabled: addBlocked, onClick: addWatch },
                 busy === 'addWatch' ? h(Spinner) : null, busy === 'addWatch' ? t('monitor.adding') : t('common.add'))))) : null,
         watches.length === 0
           ? h('div', { className: 'prt-empty', style: { marginTop: '14px' } },
             h('div', { className: 'prt-emptyTitle' }, t('monitor.noWatches')),
-            h('p', { className: 'prt-emptyText' }, t('monitor.noWatchesHint')))
+            h('p', { className: 'prt-emptyText' }, t('monitor.noWatchesHint')),
+            h('div', { className: 'prt-emptySteps' },
+              h('div', null, t('monitor.emptyStep1')),
+              h('div', null, t('monitor.emptyStep2')),
+              h('div', null, t('monitor.emptyStep3'))),
+            h('div', { className: 'prt-emptyActions' },
+              h('button', { type: 'button', className: 'prt-btn prt-btn--primary', onClick: openAdd }, '+ ' + t('monitor.emptyCta'))))
           : watches.map(watch => h('div', { key: watch.id, className: 'prt-card' },
             h('div', { className: 'prt-cardHead' },
               h('div', { style: { minWidth: 0, flex: '1 1 320px' } },
                 h('div', { className: 'prt-row' },
                   h('span', { className: 'prt-repo' }, watch.repo),
                   h('span', { className: 'prt-pill ' + (watch.enabled ? 'prt-pill--ok' : 'prt-pill--dim') }, h('span', { className: 'prt-dot', 'aria-hidden': true }), watch.enabled ? t('monitor.watchEnabled') : t('monitor.watchDisabled'))),
-                h('div', { className: 'prt-path' }, watch.workspaceTitle ? watch.workspaceTitle + ' · ' + watch.workspacePath : watch.workspacePath),
+                h('div', { className: 'prt-path', title: watch.workspacePath }, watch.workspaceTitle ? watch.workspaceTitle + ' · ' + shortPath(watch.workspacePath) : shortPath(watch.workspacePath)),
                 h('div', { className: 'prt-meta' },
                   h('span', null, watch.branch ? tpl(t, 'monitor.branchFilter', { branch: watch.branch }) : t('monitor.allBranches')),
-                  h('span', null, tpl(t, 'monitor.lastPolled', { time: formatTime(watch.lastPolledAt, t, t('common.never')) })),
-                  h('span', null, tpl(t, 'monitor.since', { time: formatTime(watch.since, t) }))),
+                  h('span', { title: fullTime(watch.lastPolledAt) }, tpl(t, 'monitor.lastPolled', { time: relativeTime(watch.lastPolledAt, t) })),
+                  h('span', { title: fullTime(watch.since) }, tpl(t, 'monitor.since', { time: relativeTime(watch.since, t) }))),
                 watch.lastError ? h('div', { className: 'prt-errText' }, tpl(t, 'monitor.watchError', { message: watch.lastError })) : null),
               h('div', { className: 'prt-row' },
+                h('button', { type: 'button', className: 'prt-btn prt-btn--sm', onClick: () => { setTaskFilter('all'); setTaskQuery(watch.repo); setTab('tasks') } }, t('monitor.viewTasks')),
                 h('button', { type: 'button', className: 'prt-btn prt-btn--sm', 'aria-pressed': watch.enabled ? 'true' : 'false', onClick: () => toggleWatch(watch) }, watch.enabled ? t('monitor.pauseWatch') : t('monitor.enableWatch')),
                 h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost prt-btn--danger', onClick: () => removeWatch(watch) }, t('monitor.removeWatch')))))))
 
@@ -802,6 +1027,7 @@ window.__ModuleLoader__.load({
         const isFinished = task.status === 'done' || task.status === 'blocked' || task.status === 'error' || task.status === 'cancelled'
         const sessions = Array.isArray(task.sessionIds) ? task.sessionIds : []
         const shownSummary = task.summary || task.lastSummary || ''
+        const fullPath = task.worktreePath || task.workspacePath || ''
         return h('div', { key: task.id, className: 'prt-card' },
           h('div', { className: 'prt-taskHead' },
             h('div', { style: { minWidth: 0, flex: '1 1 340px' } },
@@ -812,8 +1038,8 @@ window.__ModuleLoader__.load({
                 h('span', null, tpl(t, 'tasks.mode', { mode: task.mode === 'review' ? t('tasks.mode.review') : t('tasks.mode.review-fix') })),
                 h('span', null, tpl(t, 'tasks.rounds', { used: task.roundsUsed || 0, max: task.maxRounds || maxRounds })),
                 h('span', null, tpl(t, 'tasks.handoffs', { used: task.handoffCount || 0, max: task.maxHandoffs !== null && task.maxHandoffs !== undefined ? task.maxHandoffs : maxHandoffs })),
-                h('span', null, formatTime(task.updatedAt, t))),
-              h('div', { className: 'prt-path' }, tpl(t, 'tasks.workspace', { path: task.worktreePath || task.workspacePath || '' }))),
+                h('span', { title: fullTime(task.updatedAt) }, tpl(t, 'tasks.updatedAt', { time: relativeTime(task.updatedAt, t) }))),
+              h('div', { className: 'prt-path', title: fullPath }, tpl(t, 'tasks.workspace', { path: shortPath(fullPath) }))),
             h('div', { className: 'prt-row' },
               h(Pill, { tone: statusTone(task.status), dot: true }, t('status.' + (task.phase === 'preparing' ? 'preparing' : task.status))),
               task.fixPrUrl ? h('a', { className: 'prt-link prt-small', href: task.fixPrUrl, target: '_blank', rel: 'noreferrer noopener' }, t('tasks.fixPr') + ' ↗') : null,
@@ -830,11 +1056,49 @@ window.__ModuleLoader__.load({
           task.status === 'running' && !shownSummary ? h('div', { className: 'prt-hint', style: { marginTop: '10px' } }, t('tasks.noSummary')) : null)
       }
 
-      const renderTasks = () => tasks.length === 0
-        ? h('div', { className: 'prt-empty' },
-          h('div', { className: 'prt-emptyTitle' }, t('tasks.empty')),
-          h('p', { className: 'prt-emptyText' }, t('tasks.emptyHint')))
-        : h('div', null, tasks.map(publicTaskCard))
+      const renderTasks = () => {
+        if (tasks.length === 0) {
+          return h('div', { className: 'prt-empty' },
+            h('div', { className: 'prt-emptyTitle' }, t('tasks.empty')),
+            h('p', { className: 'prt-emptyText' }, t('tasks.emptyHint')))
+        }
+        const filters = ['all', 'active', 'attention', 'done', 'cancelled']
+        const bucketOf = status => status === 'done' ? 'done'
+          : status === 'cancelled' ? 'cancelled'
+            : (status === 'blocked' || status === 'error') ? 'attention' : 'active'
+        const counts = { all: tasks.length, active: 0, attention: 0, done: 0, cancelled: 0 }
+        for (const task of tasks) counts[bucketOf(task.status)] += 1
+        const terms = taskQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+        const filtered = tasks.filter(task => {
+          if (taskFilter !== 'all' && bucketOf(task.status) !== taskFilter) return false
+          if (terms.length === 0) return true
+          const haystack = [
+            '#' + task.number, String(task.number), task.title, task.repo, task.summary || '', task.lastSummary || '',
+            task.error || '', task.fixBranch || '', task.worktreePath || '',
+          ].join(' ').toLowerCase()
+          return terms.every(term => haystack.includes(term))
+        })
+        return h('div', null,
+          h('div', { className: 'prt-taskTools' },
+            h('div', { className: 'prt-filterRow', role: 'group', 'aria-label': t('tab.tasks') },
+              filters.map(filter => h('button', {
+                key: filter, type: 'button', className: 'prt-chip' + (taskFilter === filter ? ' prt-chip--active' : ''),
+                'aria-pressed': taskFilter === filter ? 'true' : 'false', onClick: () => setTaskFilter(filter),
+              }, t('tasks.filter.' + filter), h('span', { className: 'prt-count' }, String(counts[filter]))))),
+            h('div', { className: 'prt-taskSearch' },
+              h('input', {
+                className: 'prt-input', type: 'search', value: taskQuery, placeholder: t('tasks.searchPlaceholder'),
+                'aria-label': t('tasks.searchPlaceholder'), onChange: event => setTaskQuery(event.target.value),
+              }),
+              taskQuery ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost', onClick: () => setTaskQuery('') }, t('tasks.clearSearch')) : null)),
+          filtered.length === 0
+            ? h('div', { className: 'prt-empty' },
+              h('div', { className: 'prt-emptyTitle' }, t('tasks.noMatch')),
+              h('p', { className: 'prt-emptyText' }, t('tasks.noMatchHint')),
+              h('div', { className: 'prt-row', style: { justifyContent: 'center', marginTop: '14px' } },
+                h('button', { type: 'button', className: 'prt-btn', onClick: () => { setTaskFilter('all'); setTaskQuery('') } }, t('tasks.clearFilters'))))
+            : filtered.map(publicTaskCard))
+      }
 
       const renderSettings = () => {
         if (!draft) return null
@@ -885,7 +1149,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'prt-settingRow' },
               h('div', { className: 'prt-settingText' },
                 h('div', { className: 'prt-settingTitle' }, t('settings.maxConcurrent')),
-                h('div', { className: 'prt-hint' }, '1–5')),
+                h('div', { className: 'prt-hint' }, t('settings.maxConcurrentHint'))),
               h('div', { className: 'prt-settingControl' },
                 h('input', { className: 'prt-input', type: 'number', min: 1, max: 5, value: draft.maxConcurrentTasks, onChange: event => patchDraft({ maxConcurrentTasks: event.target.value }), 'aria-label': t('settings.maxConcurrent') }))),
             h('div', { className: 'prt-settingRow' },
@@ -914,7 +1178,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'prt-card' },
             h('div', { className: 'prt-formGrid' },
               selectField(t('settings.agentPreset'), draft.agentPreset, value => patchDraft({ agentPreset: value }), agentPresetOptions),
-              selectField(t('settings.permissionPreset'), draft.permissionPreset, value => patchDraft({ permissionPreset: value }), permissionOptions, t('settings.permissionHint')),
+              selectField(t('settings.permissionPreset'), draft.permissionPreset, value => patchDraft({ permissionPreset: value }), permissionOptions, permissionDescription(draft.permissionPreset, t('settings.permissionHint'), t)),
               h('div', { className: 'prt-field' },
                 h('span', { className: 'prt-label' }, t('settings.reviewPermissionPreset')),
                 h('div', { className: 'prt-hint' }, t('settings.reviewPermissionLocked'))),
@@ -927,12 +1191,28 @@ window.__ModuleLoader__.load({
             h('div', { className: 'prt-hint' }, t('settings.securityNote')),
             h('div', { className: 'prt-hint', style: { marginTop: '6px' } }, t('settings.permissionHint'))),
           h('div', { className: 'prt-footerBar' },
-            h('button', { type: 'button', className: 'prt-btn prt-btn--ghost', onClick: () => setDraft({ ...settings }) }, t('settings.reload')),
-            h('button', { type: 'button', className: 'prt-btn prt-btn--primary', disabled: busy === 'save', onClick: saveSettings }, busy === 'save' ? h(Spinner) : null, busy === 'save' ? t('common.saving') : t('common.save'))))
+            h('span', { className: 'prt-pill ' + (settingsDirty ? 'prt-pill--warn' : 'prt-pill--dim'), title: settingsDirty ? t('settings.unsavedHint') : '' }, settingsDirty ? t('settings.unsaved') : t('settings.saved')),
+            h('button', { type: 'button', className: 'prt-btn prt-btn--ghost', disabled: !settingsDirty || busy === 'save', onClick: () => setDraft({ ...settings }) }, t('settings.reload')),
+            h('button', { type: 'button', className: 'prt-btn prt-btn--primary', disabled: busy === 'save' || !settingsDirty, onClick: saveSettings }, busy === 'save' ? h(Spinner) : null, busy === 'save' ? t('common.saving') : t('common.save'))))
+      }
+
+      const switchTab = next => {
+        if (next === tab) return
+        if (tab === 'settings' && settingsDirty) {
+          setConfirmState({
+            title: t('settings.unsaved'),
+            text: t('settings.unsavedConfirm'),
+            yesLabel: t('settings.discardAndLeave'),
+            noLabel: t('settings.keepEditing'),
+            onConfirm: () => { setDraft({ ...settings }); setTab(next) },
+          })
+          return
+        }
+        setTab(next)
       }
 
       const tabButton = (id, label, count) => h('button', {
-        type: 'button', role: 'tab', className: 'prt-tab', 'aria-selected': tab === id ? 'true' : 'false', onClick: () => setTab(id),
+        type: 'button', role: 'tab', className: 'prt-tab', 'aria-selected': tab === id ? 'true' : 'false', onClick: () => switchTab(id),
       }, label, count !== undefined && count > 0 ? h('span', { className: 'prt-count' }, String(count)) : null)
 
       return h('div', { className: 'prt-root' },
@@ -949,20 +1229,26 @@ window.__ModuleLoader__.load({
                 ghKnown ? h(Pill, { tone: ghReady ? 'ok' : 'warn' }, ghReady ? t('header.githubReady') : t('header.githubMissing')) : null,
                 queuedCount > 0 ? h(Pill, { tone: 'dim' }, tpl(t, 'header.queued', { n: queuedCount })) : null)),
             h('div', { className: 'prt-headActions' },
-              h('span', { className: 'prt-small prt-muted', style: { marginRight: '4px' } }, tpl(t, 'header.lastPoll', { time: formatTime(runtime.lastPollAt, t, t('common.never')) })),
+              h('span', { className: 'prt-small prt-muted', style: { marginRight: '4px' }, title: fullTime(runtime.lastPollAt) }, tpl(t, 'header.lastPoll', { time: relativeTime(runtime.lastPollAt, t) })),
               h('button', { type: 'button', className: 'prt-btn', disabled: busy === 'poll' || runtime.polling, onClick: onPollNow }, busy === 'poll' || runtime.polling ? h(Spinner) : null, busy === 'poll' || runtime.polling ? t('header.polling') : t('header.pollNow')))),
           missingServices.length > 0 ? h('div', { className: 'prt-banner prt-banner--warn' }, tpl(t, 'misc.serviceMissing', { services: missingServices.join(', ') })) : null,
           renderBanner(),
-          confirmState ? h('div', { className: 'prt-card prt-banner--warn', style: { borderColor: 'color-mix(in srgb,var(--dsw-alias-state-warn-primary) 40%,transparent)' }, role: 'alertdialog', 'aria-label': t('misc.confirm') },
-            h('div', { style: { fontWeight: 600, marginBottom: '10px' } }, confirmState.text),
-            h('div', { className: 'prt-row', style: { justifyContent: 'flex-end' } },
-              h('button', { type: 'button', className: 'prt-btn prt-btn--sm', onClick: () => setConfirmState(null) }, t('misc.no')),
-              h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--primary', onClick: onConfirm }, t('misc.yes')))) : null,
+          allPaused ? h('div', { className: 'prt-banner prt-banner--warn', role: 'status' }, t('header.allPausedHint')) : null,
+          enabled && runtime.lastPollError ? h('div', { className: 'prt-banner prt-banner--warn', role: 'alert' },
+            h('span', null, tpl(t, 'header.pollError', { message: runtime.lastPollError })),
+            h('button', { type: 'button', className: 'prt-btn prt-btn--sm', disabled: busy === 'poll' || runtime.polling, onClick: onPollNow }, busy === 'poll' || runtime.polling ? t('header.polling') : t('header.pollNow'))) : null,
           h('div', { className: 'prt-tabs', role: 'tablist' },
             tabButton('monitor', t('tab.monitor'), watches.length),
             tabButton('tasks', t('tab.tasks'), tasks.length),
             tabButton('settings', t('tab.settings'))),
-          tab === 'monitor' ? renderMonitor() : tab === 'tasks' ? renderTasks() : renderSettings()))
+          tab === 'monitor' ? renderMonitor() : tab === 'tasks' ? renderTasks() : renderSettings()),
+        confirmState ? h('div', { className: 'prt-modalBackdrop', onClick: event => { if (event.target === event.currentTarget) setConfirmState(null) } },
+          h('div', { className: 'prt-modal', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': confirmState.title || t('misc.confirm') },
+            h('div', { className: 'prt-modalTitle' }, confirmState.title || t('misc.confirm')),
+            h('div', { className: 'prt-modalText' }, confirmState.text),
+            h('div', { className: 'prt-modalActions' },
+              h('button', { type: 'button', className: 'prt-btn', autoFocus: true, onClick: () => setConfirmState(null) }, confirmState.noLabel || t('common.cancel')),
+              h('button', { type: 'button', className: 'prt-btn prt-btn--primary', onClick: onConfirm }, confirmState.yesLabel || t('misc.yes'))))) : null)
     }
 
     return {
