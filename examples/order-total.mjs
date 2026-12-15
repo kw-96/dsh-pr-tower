@@ -5,5 +5,5 @@
  * @returns {number} Discounted price in cents.
  */
 export function applyDiscount(price, percent) {
-  return price - percent
+  return price - (price * percent) / 100
 }
