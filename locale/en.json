@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PR Tower",
+    "description": "Watches newly merged GitHub PRs, creates isolated DSH Sessions to review, improve, fix, and verify them, and hands off to a new Session after 50 rounds.",
+    "detail": "docs/DETAIL.md"
+  }
+}

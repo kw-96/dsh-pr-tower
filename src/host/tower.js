@@ -1,0 +1,1172 @@
+/** PR Tower Host orchestration: poll merged PRs, drive isolated DSH sessions, hand off at the round limit. */
+
+import { randomUUID } from 'node:crypto'
+import { promises as fs, statSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { GhClient } from './github.js'
+import { GitClient } from './git.js'
+import { parseAssistantStatus } from './prompt.js'
+import { buildInitialPrompt, buildContinuationPrompt, buildSuccessorPrompt } from './prompt.js'
+import { StateStore, validateSettingsPatch } from './store.js'
+import {
+  TowerError, clone, errorMessage, newId, normalizeRepo, nowIso, repoSlug, safeMessage, truncate,
+} from './util.js'
+
+const FINISHED = new Set(['done', 'blocked', 'error', 'cancelled'])
+const RETRYABLE = new Set(['error', 'blocked', 'cancelled'])
+
+/** @param {any} resource */
+async function disposeAsync(resource) {
+  if (!resource) return
+  try {
+    if (typeof resource[Symbol.asyncDispose] === 'function') await resource[Symbol.asyncDispose]()
+    else if (typeof resource.dispose === 'function') await resource.dispose()
+  } catch {
+    // Releasing a preset scope is best-effort; the agent already owns its mounted context.
+  }
+}
+
+/** Build a plain user-role message without importing DSH internals. */
+export function makeUserMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  }
+}
+
+/** Read the latest assistant text from a Session event list. */
+export function extractLastAssistantText(events) {
+  if (!Array.isArray(events)) return ''
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (!event || event.type !== 'assistant/message') continue
+    const content = event.data && event.data.message && event.data.message.content
+    if (!Array.isArray(content)) return ''
+    const text = content
+      .filter(block => block && block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+    if (text.trim()) return text
+  }
+  return ''
+}
+
+function publicTask(task) {
+  return {
+    id: task.id,
+    repo: task.repo,
+    number: task.number,
+    title: task.title,
+    url: task.url,
+    author: task.author,
+    mergeCommitSha: task.mergeCommitSha,
+    baseBranch: task.baseBranch,
+    headBranch: task.headBranch,
+    mergedAt: task.mergedAt,
+    status: task.status,
+    phase: task.phase,
+    mode: task.mode,
+    workspaceId: task.workspaceId,
+    workspacePath: task.workspacePath,
+    worktreePath: task.worktreePath,
+    fixBranch: task.fixBranch,
+    fixPrUrl: task.fixPrUrl || null,
+    sessionIds: task.sessionIds || [],
+    currentSessionId: task.currentSessionId || null,
+    previousSessionIds: task.previousSessionIds || [],
+    roundsUsed: task.roundsUsed || 0,
+    handoffCount: task.handoffCount || 0,
+    maxRounds: task.maxRounds || null,
+    maxHandoffs: Number.isFinite(task.maxHandoffs) ? task.maxHandoffs : null,
+    retryCount: task.retryCount || 0,
+    lastStatus: task.lastStatus || null,
+    lastSummary: task.lastSummary || '',
+    summary: task.summary || '',
+    error: task.error || null,
+    handoff: task.handoff ? {
+      fromSessionId: task.handoff.fromSessionId,
+      text: truncate(task.handoff.text || '', 6000),
+      at: task.handoff.at,
+      structured: task.handoff.structured === true,
+    } : null,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    startedAt: task.startedAt || null,
+    finishedAt: task.finishedAt || null,
+    roundStartedAt: task.roundStartedAt || null,
+  }
+}
+
+export class PrTowerService {
+  /**
+   * @param {any} ctx - DSH Host context.
+   * @param {{ config?: Record<string, any>, stateDir?: string, github?: any, git?: any, now?: () => number, manualLoop?: boolean, repoLimit?: number }} [options]
+   */
+  constructor(ctx, options = {}) {
+    this.ctx = ctx
+    this.options = options
+    const config = options.config || {}
+    this.now = options.now || (() => Date.now())
+    this.stateDir = path.resolve(
+      options.stateDir || config.stateDir || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'pr-tower'),
+    )
+    this.worktreeRoot = path.join(this.stateDir, 'worktrees')
+    this.store = new StateStore(this.stateDir)
+    this.github = options.github || new GhClient({ command: config.ghCommand || 'gh' })
+    this.git = options.git || new GitClient({ command: config.gitCommand || 'git' })
+    this.runtime = {
+      stopped: false,
+      tickTimer: null,
+      ticking: false,
+      polling: false,
+      lastPollAttempt: null,
+      lastTickAt: null,
+      githubAuth: null,
+      activeStarts: new Set(),
+      processedIdle: new Map(),
+    }
+    this.ready = null
+  }
+
+  /** @param {string} name */
+  service(name) {
+    const ctx = this.ctx
+    try {
+      if (typeof ctx.get === 'function') {
+        const value = ctx.get(name)
+        if (value !== undefined) return value
+      }
+    } catch {
+      // Optional services can be absent in a reduced composition.
+    }
+    try {
+      return ctx[name]
+    } catch {
+      return undefined
+    }
+  }
+
+  /** @param {string} message */
+  info(message) {
+    try { this.ctx.logger?.info?.(`dsh-pr-tower: ${message}`) } catch { /* logging must not fail the watcher */ }
+  }
+
+  /** @param {string} message */
+  warn(message) {
+    try { this.ctx.logger?.warn?.(`dsh-pr-tower: ${message}`) } catch { /* logging must not fail the watcher */ }
+  }
+
+  /** Load state and start the background loop. Idempotent. */
+  init() {
+    if (this.ready) return this.ready
+    this.ready = (async () => {
+      await this.store.load()
+      this.syncCliCommands(this.store.state.settings)
+      if (!this.options.manualLoop) this.scheduleTick(1000)
+      return this
+    })()
+    return this.ready
+  }
+
+  async stop() {
+    this.runtime.stopped = true
+    if (this.runtime.tickTimer) {
+      clearTimeout(this.runtime.tickTimer)
+      this.runtime.tickTimer = null
+    }
+    try { await this.store.flush() } catch { /* shutdown is best effort */ }
+  }
+
+  /** @param {any} settings */
+  syncCliCommands(settings) {
+    if (settings.ghCommand) this.github.command = settings.ghCommand
+    if (settings.gitCommand) this.git.command = settings.gitCommand
+  }
+
+  /** @param {number} delay */
+  scheduleTick(delay = 2000) {
+    if (this.runtime.stopped || this.options.manualLoop) return
+    if (this.runtime.tickTimer) clearTimeout(this.runtime.tickTimer)
+    this.runtime.tickTimer = setTimeout(() => {
+      this.runtime.tickTimer = null
+      void this.tick().catch(error => this.warn(`tick failed: ${safeMessage(error)}`)).finally(() => this.scheduleTick(2000))
+    }, delay)
+    if (typeof this.runtime.tickTimer.unref === 'function') this.runtime.tickTimer.unref()
+  }
+
+  /** One scheduler pass: due poll (not awaited), reconcile active sessions, start queued tasks. */
+  async tick() {
+    if (this.runtime.ticking || this.runtime.stopped) return
+    this.runtime.ticking = true
+    try {
+      const state = this.store.snapshot()
+      const settings = state.settings
+      this.syncCliCommands(settings)
+      const now = this.now()
+      const due = this.runtime.lastPollAttempt === null
+        || now - this.runtime.lastPollAttempt >= settings.pollIntervalSeconds * 1000
+      if (settings.enabled && due) {
+        this.runtime.lastPollAttempt = now
+        void this.pollAll().catch(error => this.warn(`poll failed: ${safeMessage(error)}`))
+      }
+      await this.reconcileAll()
+      await this.startQueued()
+    } finally {
+      this.runtime.lastTickAt = nowIso(this.now())
+      this.runtime.ticking = false
+    }
+  }
+
+  async recordWatchError(watchId, message) {
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const watch = draft.watches.find(w => w.id === watchId)
+      if (watch) {
+        watch.lastError = message
+        watch.lastPolledAt = at
+        watch.updatedAt = at
+      }
+    })
+  }
+
+  async recordPollFinished(errorMessageText) {
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      draft.cache.lastPollAt = at
+      draft.cache.lastPollError = errorMessageText || null
+      draft.runtime.lastPollAt = at
+      draft.runtime.lastPollError = errorMessageText || null
+    })
+  }
+
+  /** Run one poll across every enabled watch. Never throws for per-watch failures. */
+  async pollAll() {
+    if (this.runtime.polling) return { skipped: true, watches: 0, newTasks: 0, skippedPullRequests: 0, errors: [] }
+    this.runtime.polling = true
+    const summary = { watches: 0, newTasks: 0, skippedPullRequests: 0, errors: [] }
+    try {
+      const state = this.store.snapshot()
+      const settings = state.settings
+      this.syncCliCommands(settings)
+      if (!settings.enabled) return summary
+      const auth = await this.github.authStatus()
+      this.runtime.githubAuth = auth
+      if (!auth.ready) {
+        const message = `GitHub CLI 未就绪：${auth.message || auth.code || 'unknown'}`
+        summary.errors.push({ repo: '*', message })
+        await this.recordPollFinished(message)
+        return summary
+      }
+      const watches = state.watches.filter(w => w.enabled)
+      for (const watch of watches) {
+        summary.watches += 1
+        try {
+          const result = await this.pollWatch(watch.id)
+          summary.newTasks += result.created
+          summary.skippedPullRequests += result.skipped
+        } catch (error) {
+          const message = safeMessage(error, 600)
+          summary.errors.push({ repo: watch.repo, watchId: watch.id, message })
+          this.warn(`poll ${watch.repo} failed: ${message}`)
+          await this.recordWatchError(watch.id, message)
+        }
+      }
+      const firstError = summary.errors.length ? `${summary.errors.length} 个仓库轮询失败：${summary.errors[0].message}` : null
+      await this.recordPollFinished(firstError)
+      return summary
+    } finally {
+      this.runtime.polling = false
+    }
+  }
+
+  /** Poll one enabled watch and persist discovered tasks and dismissals. */
+  async pollWatch(watchId) {
+    const state = this.store.snapshot()
+    const watch = state.watches.find(w => w.id === watchId && w.enabled)
+    if (!watch) return { created: 0, skipped: 0 }
+    const settings = state.settings
+    this.syncCliCommands(settings)
+    const sinceDate = new Date(Date.parse(watch.since) - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const candidates = await this.github.searchMergedPullRequests(watch.repo, sinceDate)
+    const newTasks = []
+    const dismissed = {}
+    let created = 0
+    let skipped = 0
+    let softError = null
+    for (const candidate of candidates) {
+      const current = this.store.snapshot()
+      const known = Object.values(current.tasks).some(t => t.repo.toLowerCase() === watch.repo.toLowerCase() && t.number === candidate.number)
+      if (known) continue
+      if (Object.keys(current.dismissed).some(key => key.startsWith(`${watch.repo}#${candidate.number}@`))) continue
+      let pr
+      try {
+        pr = await this.github.getPullRequest(watch.repo, candidate.number)
+      } catch (error) {
+        if (error && (error.code === 'GH_AUTH' || error.code === 'GH_RATE_LIMIT')) throw error
+        softError = `读取 ${watch.repo}#${candidate.number} 失败：${safeMessage(error, 300)}`
+        this.warn(softError)
+        continue
+      }
+      const mergedAtMs = Date.parse(pr.mergedAt || '')
+      if (!pr.merged || !pr.mergedAt || !Number.isFinite(mergedAtMs)) {
+        const key = `${watch.repo}#${pr.number}@${pr.mergeCommitSha || pr.headSha || 'unmerged'}`
+        dismissed[key] = { reason: 'not-merged', at: nowIso(this.now()) }
+        skipped += 1
+        continue
+      }
+      if (mergedAtMs < Date.parse(watch.since)) {
+        const key = `${watch.repo}#${pr.number}@${pr.mergeCommitSha || pr.headSha}`
+        dismissed[key] = { reason: 'before-watch-start', at: nowIso(this.now()) }
+        skipped += 1
+        continue
+      }
+      const sha = pr.mergeCommitSha || pr.headSha
+      if (!sha) {
+        softError = `${watch.repo}#${pr.number} 缺少合入提交`;
+        continue
+      }
+      const key = `${watch.repo}#${pr.number}@${sha}`
+      let skipReason = null
+      if (watch.branch && pr.baseBranch !== watch.branch) skipReason = 'other-base-branch'
+      else if (settings.fixBranchPrefix && pr.headBranch.startsWith(settings.fixBranchPrefix)) skipReason = 'self-fix-branch'
+      else if (pr.title.startsWith('[PR Tower]')) skipReason = 'self-title'
+      else if (settings.skipLabel && pr.labels.includes(settings.skipLabel)) skipReason = 'skip-label'
+      else if (Object.values(current.tasks).some(t => t.fixPrUrl && t.fixPrUrl === pr.url)) skipReason = 'self-fix-pr'
+      if (skipReason) {
+        dismissed[key] = { reason: skipReason, at: nowIso(this.now()) }
+        skipped += 1
+        continue
+      }
+      const shortSha = sha.slice(0, 7)
+      const createdAt = nowIso(this.now())
+      const task = {
+        id: `task-${repoSlug(watch.repo)}-${pr.number}-${sha.slice(0, 8)}`,
+        key,
+        watchId: watch.id,
+        repo: watch.repo,
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        author: pr.author,
+        mergeCommitSha: sha,
+        baseBranch: pr.baseBranch,
+        baseSha: pr.baseSha,
+        headBranch: pr.headBranch,
+        headSha: pr.headSha,
+        mergedAt: pr.mergedAt,
+        labels: pr.labels,
+        changedFiles: pr.changedFiles,
+        additions: pr.additions,
+        deletions: pr.deletions,
+        mode: settings.mode,
+        workspaceId: watch.workspaceId,
+        workspacePath: watch.workspacePath,
+        worktreePath: path.join(this.worktreeRoot, `${repoSlug(watch.repo)}-${pr.number}-${shortSha}`),
+        fixBranch: `${settings.fixBranchPrefix}${pr.number}-${shortSha}`,
+        status: 'queued',
+        phase: 'queued',
+        sessionIds: [],
+        previousSessionIds: [],
+        currentSessionId: null,
+        roundsUsed: 0,
+        handoffCount: 0,
+        maxRounds: settings.maxRounds,
+        maxHandoffs: settings.maxHandoffs,
+        retryCount: 0,
+        pendingKind: 'initial',
+        roundStartedAt: null,
+        lastStatus: null,
+        lastSummary: '',
+        summary: '',
+        error: null,
+        handoff: null,
+        fixPrUrl: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        finishedAt: null,
+      }
+      newTasks.push(task)
+      created += 1
+    }
+    const polledAt = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const live = draft.watches.find(w => w.id === watchId)
+      if (!live) return
+      for (const [key, entry] of Object.entries(dismissed)) draft.dismissed[key] = entry
+      for (const task of newTasks) {
+        const duplicate = Object.values(draft.tasks).some(t => t.repo === task.repo && t.number === task.number)
+        if (duplicate || draft.dismissed[task.key]) continue
+        draft.tasks[task.id] = task
+      }
+      live.lastPolledAt = polledAt
+      live.lastError = softError
+      live.updatedAt = polledAt
+    })
+    return { created, skipped }
+  }
+
+  /** Resolve an existing workspace by id or reuse/create it from an absolute directory. */
+  async resolveWorkspace(workspaceId, workspacePath) {
+    const registry = this.service('workspaceRegistry')
+    if (!registry) throw new TowerError('DSH workspaceRegistry 服务不可用', 'PRTOWER_NO_WORKSPACE_REGISTRY')
+    if (workspaceId) {
+      const workspace = registry.get(workspaceId)
+      if (!workspace) throw new TowerError(`工作区 ${workspaceId} 不存在或已被删除`, 'PRTOWER_WORKSPACE_MISSING')
+      return workspace
+    }
+    if (!workspacePath || !path.isAbsolute(workspacePath)) {
+      throw new TowerError('工作区目录必须是绝对路径', 'PRTOWER_WORKSPACE_INVALID')
+    }
+    try {
+      if (!statSync(workspacePath).isDirectory()) throw new Error('not a directory')
+    } catch {
+      throw new TowerError(`目录不存在或不是文件夹：${workspacePath}`, 'PRTOWER_WORKSPACE_INVALID')
+    }
+    return await registry.create(workspacePath)
+  }
+
+  /** Resolve initial model options: explicit selection wins, otherwise DSH's deployment default applies. */
+  resolveAgentOptions(settings) {
+    const options = {}
+    if (settings.provider && settings.model) {
+      options.provider = settings.provider
+      options.model = settings.model
+      if (settings.reasoningEffort) options.reasoningEffort = settings.reasoningEffort
+    } else {
+      const defaults = this.service('agentDefaultModel')
+      try {
+        const selection = defaults && typeof defaults.currentSelection === 'function' ? defaults.currentSelection() : null
+        if (selection && selection.provider && selection.model) {
+          options.provider = selection.provider
+          options.model = selection.model
+          if (selection.reasoningEffort) options.reasoningEffort = selection.reasoningEffort
+        }
+      } catch {
+        // Let the Agent factory supply its own default when currentSelection is unavailable.
+      }
+    }
+    return options
+  }
+
+  /** @param {any} task @param {any} settings */
+  titleFor(task, settings) {
+    const suffix = [
+      task.handoffCount > 0 ? ` · 接力 ${task.handoffCount}` : '',
+      task.retryCount > 0 ? ` · 重试 ${task.retryCount}` : '',
+    ].join('')
+    const shortRepo = String(task.repo || '').split('/').pop() || task.repo
+    return `${settings.titlePrefix || 'PR 防护塔'} · ${shortRepo}#${task.number}${suffix}`
+  }
+
+  /**
+   * Apply sandbox/permission knobs to a session. Review-only tasks always get the read-only preset.
+   * @param {any} agent @param {any} task @param {any} settings
+   */
+  async applyRuntimePolicy(agent, task, settings) {
+    const workingDirectory = this.service('workingDirectory')
+    if (workingDirectory && typeof workingDirectory.set === 'function' && task.worktreePath) {
+      await workingDirectory.set(agent, task.worktreePath)
+    }
+    const presetName = task.mode === 'review'
+      ? (settings.reviewPermissionPreset || 'read-only')
+      : settings.permissionPreset
+    const permissions = this.service('permissionPresets')
+    if (permissions && typeof permissions.set === 'function') {
+      if (typeof permissions.resolve === 'function') permissions.resolve(presetName)
+      permissions.set(agent.session, presetName)
+    }
+    const approval = this.service('approval')
+    if (settings.autoApprove && approval && typeof approval.setPolicy === 'function') {
+      try {
+        approval.setPolicy(agent, 'never')
+      } catch (error) {
+        this.warn(`could not set approval policy to never: ${safeMessage(error, 200)}`)
+      }
+    }
+  }
+
+  /** Create one Session for a task, attach it to the workspace, move it into the isolated worktree and start its first turn. */
+  async createSession(taskId, { kind = 'initial', handoffText = null, digest = null, reason } = {}) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task || task.status !== 'running') return null
+    const settings = state.settings
+    const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
+    const agents = this.service('agents')
+    if (!agents || typeof agents.create !== 'function') throw new TowerError('DSH agents 服务不可用', 'PRTOWER_NO_AGENTS')
+    const presets = this.service('agentPresets')
+    let scope = null
+    let preset = null
+    let handle = null
+    let sessionId = null
+    let attached = false
+    try {
+      if (presets && typeof presets.resolve === 'function') {
+        preset = await presets.resolve(settings.agentPreset || 'standard')
+        if (typeof presets.acquireScope === 'function') scope = await presets.acquireScope(preset.id)
+      }
+      sessionId = `prtower-${randomUUID()}`
+      const agentOptions = this.resolveAgentOptions(settings)
+      handle = await agents.create({
+        sessionId,
+        meta: {
+          cwd: workspace.path,
+          ...(preset ? { agentPreset: preset.id } : {}),
+        },
+        agentOptions,
+        setup: async (agentCtx) => {
+          if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
+        },
+      })
+      const agent = handle.agent
+      if (!agent) throw new TowerError('DSH 没有返回 Agent', 'PRTOWER_NO_AGENT')
+      await workspace.attachSession(sessionId)
+      attached = true
+      await this.applyRuntimePolicy(agent, task, settings)
+      const titles = this.service('sessionTitle')
+      if (titles && typeof titles.rename === 'function') {
+        try { titles.rename(agent.session, this.titleFor(task, settings)) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
+      }
+      const effectiveSettings = {
+        ...settings,
+        maxRounds: task.maxRounds ?? settings.maxRounds,
+        maxHandoffs: task.maxHandoffs ?? settings.maxHandoffs,
+      }
+      const prompt = kind === 'initial'
+        ? buildInitialPrompt(task, effectiveSettings, { workspacePath: workspace.path, sessionNumber: task.handoffCount + 1 })
+        : buildSuccessorPrompt(task, effectiveSettings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
+      const live = this.store.snapshot().tasks[taskId]
+      if (!live || live.status !== 'running') {
+        // The task was cancelled while its Session was being created.
+        if (attached) { try { await workspace.detachSession(sessionId) } catch { /* best effort */ } }
+        try { await handle.dispose?.() } catch { /* best effort */ }
+        return null
+      }
+      agent.followup(makeUserMessage(prompt))
+      const at = nowIso(this.now())
+      await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current || current.status !== 'running') return
+        current.sessionIds = [...(current.sessionIds || []), sessionId]
+        current.currentSessionId = sessionId
+        current.roundsUsed = 1
+        current.roundStartedAt = at
+        current.phase = 'running'
+        current.updatedAt = at
+        current.pendingKind = 'initial'
+        current.lastStatus = 'running'
+        current.error = null
+      })
+      return { agent, sessionId }
+    } catch (error) {
+      if (attached && sessionId) {
+        try { await workspace.detachSession(sessionId) } catch { /* best effort */ }
+      }
+      if (handle && typeof handle.dispose === 'function') {
+        try { await handle.dispose() } catch { /* best effort */ }
+      }
+      throw error
+    } finally {
+      await disposeAsync(scope)
+    }
+  }
+
+  /** Prepare the isolated git worktree for a task. Reuses an existing worktree on retry. */
+  async prepareWorktree(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
+    const settings = state.settings
+    this.syncCliCommands(settings)
+    const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
+    let root
+    try {
+      root = await this.git.topLevel(workspace.path)
+    } catch (error) {
+      throw new TowerError(`工作区不是可用的 Git 仓库：${safeMessage(error, 500)}`, 'PRTOWER_NOT_GIT_REPO')
+    }
+    await fs.mkdir(this.worktreeRoot, { recursive: true })
+    const result = await this.git.ensureWorktree({
+      root,
+      path: task.worktreePath,
+      branch: task.fixBranch,
+      mergeSha: task.mergeCommitSha,
+      baseBranch: task.baseBranch,
+      remote: settings.remote || 'origin',
+    })
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current) return
+      current.workspaceId = workspace.id || current.workspaceId
+      current.workspacePath = workspace.path || current.workspacePath
+      current.gitRoot = root
+      current.worktreePath = result.path || task.worktreePath
+      current.fixBranch = result.branch || task.fixBranch
+      current.worktreeReadyAt = at
+      current.updatedAt = at
+    })
+    return workspace
+  }
+
+  /** Start a queued task (runs in the background after atomic status promotion). */
+  async runTaskStart(taskId, kind) {
+    try {
+      const task = this.store.snapshot().tasks[taskId]
+      if (!task || task.status !== 'running') return
+      await this.prepareWorktree(taskId)
+      if (this.store.snapshot().tasks[taskId]?.status !== 'running') return
+      const previousSummary = task.lastSummary || task.summary || task.error || ''
+      let digest = null
+      if (kind === 'retry') {
+        try { digest = await this.git.digest(task.worktreePath, task.mergeCommitSha) } catch { digest = null }
+      }
+      await this.createSession(taskId, { kind, handoffText: previousSummary || null, digest, reason: kind === 'retry' ? 'retry' : undefined })
+    } catch (error) {
+      await this.failTask(taskId, safeMessage(error, 1200))
+    }
+  }
+
+  /** Promote queued tasks up to the concurrency limit and launch them. */
+  async startQueued() {
+    const state = this.store.snapshot()
+    const settings = state.settings
+    if (!settings.enabled) return
+    const tasks = Object.values(state.tasks)
+    const active = tasks.filter(t => t.status === 'running').length
+    const slots = settings.maxConcurrentTasks - active
+    if (slots <= 0) return
+    const queued = tasks.filter(t => t.status === 'queued').sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+    for (const candidate of queued.slice(0, slots)) {
+      let kind = null
+      try {
+        kind = await this.store.mutate(draft => {
+          const current = draft.tasks[candidate.id]
+          if (!current || current.status !== 'queued') return null
+          const at = nowIso(this.now())
+          current.status = 'running'
+          current.phase = 'preparing'
+          current.startedAt = current.startedAt || at
+          current.error = null
+          current.summary = ''
+          current.updatedAt = at
+          return current.pendingKind === 'retry' ? 'retry' : 'initial'
+        })
+      } catch (error) {
+        this.warn(`could not promote task ${candidate.id}: ${safeMessage(error)}`)
+        continue
+      }
+      if (!kind) continue
+      this.runtime.activeStarts.add(candidate.id)
+      void this.runTaskStart(candidate.id, kind)
+        .catch(error => this.warn(`start task ${candidate.id} failed: ${safeMessage(error)}`))
+        .finally(() => this.runtime.activeStarts.delete(candidate.id))
+    }
+  }
+
+  async reconcileAll() {
+    const state = this.store.snapshot()
+    for (const task of Object.values(state.tasks).filter(t => t.status === 'running')) {
+      try {
+        await this.reconcileTask(task.id)
+      } catch (error) {
+        this.warn(`reconcile task ${task.id} failed: ${safeMessage(error)}`)
+      }
+    }
+  }
+
+  /** Resume an Agent on a persisted session after a Host restart / plugin reload. */
+  async resumeAgent(task, settings) {
+    const agents = this.service('agents')
+    if (!agents || typeof agents.resume !== 'function') throw new TowerError('DSH agents.resume 不可用', 'PRTOWER_NO_RESUME')
+    const presets = this.service('agentPresets')
+    let scope = null
+    let preset = null
+    let handle = null
+    try {
+      if (presets && typeof presets.resolve === 'function') {
+        preset = await presets.resolve(settings.agentPreset || 'standard')
+        if (typeof presets.acquireScope === 'function') scope = await presets.acquireScope(preset.id)
+      }
+      handle = await agents.resume({
+        resumeSessionId: task.currentSessionId,
+        agentOptions: this.resolveAgentOptions(settings),
+        setup: async (agentCtx) => {
+          if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
+        },
+      })
+      const agent = handle.agent
+      await this.applyRuntimePolicy(agent, task, settings)
+      return agent
+    } catch (error) {
+      if (handle && typeof handle.dispose === 'function') {
+        try { await handle.dispose() } catch { /* best effort */ }
+      }
+      throw error
+    } finally {
+      await disposeAsync(scope)
+    }
+  }
+
+  /** Inspect one running task and either wait, continue it, finish it, or hand it off. */
+  async reconcileTask(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task || task.status !== 'running') return
+    if (this.runtime.activeStarts.has(taskId)) return
+    const settings = state.settings
+    const agents = this.service('agents')
+    if (!agents || typeof agents.get !== 'function') return
+    let agent = task.currentSessionId ? agents.get(task.currentSessionId) : undefined
+    if (!agent) {
+      if (!task.currentSessionId) return
+      try {
+        agent = await this.resumeAgent(task, settings)
+        this.info(`resumed session ${task.currentSessionId} for task ${taskId}`)
+      } catch (error) {
+        // The session could not be resumed: continue in a new session if handoff budget permits.
+        await this.handoffTask(taskId, null, '', null, { recoveryError: safeMessage(error, 500) })
+        return
+      }
+    }
+    const now = this.now()
+    if (agent.status === 'running') {
+      const started = Date.parse(task.roundStartedAt || task.updatedAt || '')
+      const timeoutMs = (settings.roundTimeoutMinutes || 30) * 60 * 1000
+      if (Number.isFinite(started) && now - started > timeoutMs) {
+        try { agent.cancel?.({ kind: 'hook', reason: 'pr-tower round timeout' }) } catch { /* cancellation is best effort */ }
+        await this.failTask(taskId, `第 ${task.roundsUsed} 轮超过 ${settings.roundTimeoutMinutes} 分钟未完成，插件已取消该轮；可点击重试。`)
+      }
+      return
+    }
+
+    const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    const signature = `${task.currentSessionId}:${events.length}:${task.roundsUsed}`
+    if (this.runtime.processedIdle.get(taskId) === signature) return
+    this.runtime.processedIdle.set(taskId, signature)
+    const lastText = extractLastAssistantText(events)
+    const parsed = parseAssistantStatus(lastText)
+
+    if (parsed.status === 'DONE') {
+      await this.finishTask(taskId, 'done', parsed.summary || '已完成', parsed.fixPrUrl)
+      return
+    }
+    if (parsed.status === 'BLOCKED') {
+      await this.finishTask(taskId, 'blocked', parsed.summary || 'Agent 报告需要人工处理', parsed.fixPrUrl)
+      return
+    }
+    const maxRounds = task.maxRounds ?? settings.maxRounds
+    if ((task.roundsUsed || 0) >= maxRounds) {
+      await this.handoffTask(taskId, agent, lastText, parsed)
+      return
+    }
+    const nextRound = (task.roundsUsed || 0) + 1
+    const prompt = buildContinuationPrompt(task, nextRound, { ...settings, maxRounds }, {
+      missingStatus: parsed.status === null,
+      summary: parsed.summary || task.lastSummary || '',
+    })
+    try {
+      agent.followup(makeUserMessage(prompt))
+    } catch (error) {
+      await this.failTask(taskId, `发送第 ${nextRound} 轮失败：${safeMessage(error, 500)}`)
+      return
+    }
+    const at = nowIso(now)
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || current.status !== 'running') return
+      current.roundsUsed = nextRound
+      current.roundStartedAt = at
+      current.updatedAt = at
+      current.lastStatus = 'running'
+      current.lastSummary = parsed.summary || current.lastSummary || ''
+      current.lastAssistantText = truncate(lastText, 6000)
+      if (parsed.fixPrUrl) current.fixPrUrl = parsed.fixPrUrl
+    })
+  }
+
+  async finishTask(taskId, status, summary, fixPrUrl) {
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const task = draft.tasks[taskId]
+      if (!task || task.status !== 'running') return
+      task.status = status
+      task.phase = status === 'done' ? 'done' : 'blocked'
+      task.summary = truncate(summary || '', 8000)
+      task.lastSummary = truncate(summary || task.lastSummary || '', 1000)
+      task.error = null
+      task.finishedAt = at
+      task.updatedAt = at
+      if (fixPrUrl) task.fixPrUrl = fixPrUrl
+    })
+    this.info(`task ${taskId} ${status}`)
+  }
+
+  async failTask(taskId, message) {
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const task = draft.tasks[taskId]
+      if (!task || task.status !== 'running') return
+      task.status = 'error'
+      task.phase = 'error'
+      task.error = truncate(message || '未知错误', 2000)
+      task.finishedAt = at
+      task.updatedAt = at
+    })
+    this.warn(`task ${taskId} failed: ${truncate(message, 500)}`)
+  }
+
+  /** Create a successor Session after 50 rounds (or after a lost session), carrying a handoff summary. */
+  async handoffTask(taskId, _agent, lastText, parsed, options = {}) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task || task.status !== 'running') return
+    const settings = state.settings
+    const maxHandoffs = task.maxHandoffs ?? settings.maxHandoffs
+    if ((task.handoffCount || 0) >= maxHandoffs) {
+      const message = `已达到最大接力次数（${maxHandoffs} 次，共 ${(task.handoffCount || 0) + 1} 个会话），任务仍未完成。`
+        + (options.recoveryError ? ` 恢复错误：${options.recoveryError}` : '')
+        + (parsed?.summary ? ` 最近摘要：${parsed.summary}` : '')
+      await this.finishTask(taskId, 'blocked', message)
+      return
+    }
+    let digest = null
+    try {
+      digest = await this.git.digest(task.worktreePath, task.mergeCommitSha)
+    } catch (error) {
+      digest = { status: '', commits: '', diffStat: `(无法读取 git 状态：${safeMessage(error, 200)})` }
+    }
+    const structured = parsed && parsed.handoff ? parsed.handoff : null
+    const summaryPart = parsed && parsed.summary ? `上一轮摘要：${parsed.summary}` : ''
+    const excerptPart = lastText ? `上一轮回复片段：\n${truncate(lastText, 3000)}` : ''
+    const recoveryPart = options.recoveryError ? `会话恢复失败：${options.recoveryError}` : ''
+    const recordText = structured || [summaryPart, excerptPart, recoveryPart].filter(Boolean).join('\n\n') || '（上一轮没有留下可读的交接文本）'
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || current.status !== 'running') return
+      current.handoffCount = (current.handoffCount || 0) + 1
+      current.handoff = {
+        fromSessionId: current.currentSessionId || null,
+        text: truncate(recordText, 12000),
+        at,
+        structured: Boolean(structured),
+      }
+      if (current.currentSessionId) {
+        current.previousSessionIds = [...new Set([...(current.previousSessionIds || []), current.currentSessionId])]
+      }
+      current.phase = 'handoff'
+      current.updatedAt = at
+    })
+    try {
+      const created = await this.createSession(taskId, {
+        kind: 'successor',
+        handoffText: recordText,
+        digest,
+        reason: options.recoveryError ? 'recovery' : 'round-limit',
+      })
+      if (created) this.info(`task ${taskId} handed off to session ${created.sessionId}`)
+    } catch (error) {
+      await this.failTask(taskId, `创建接力会话失败：${safeMessage(error, 800)}`)
+    }
+  }
+
+  async cancelTask(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
+    if (task.status !== 'running' && task.status !== 'queued') return { cancelled: false }
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || (current.status !== 'running' && current.status !== 'queued')) return
+      current.status = 'cancelled'
+      current.phase = 'cancelled'
+      current.error = null
+      current.summary = '用户已取消'
+      current.finishedAt = at
+      current.updatedAt = at
+    })
+    if (task.currentSessionId) {
+      const agent = this.service('agents')?.get?.(task.currentSessionId)
+      if (agent && typeof agent.cancel === 'function') {
+        try { agent.cancel({ kind: 'user' }) } catch (error) { this.warn(`cancel agent failed: ${safeMessage(error, 200)}`) }
+      }
+    }
+    this.runtime.processedIdle.delete(taskId)
+    return { cancelled: true }
+  }
+
+  async retryTask(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
+    if (!RETRYABLE.has(task.status)) throw new TowerError('只有失败、阻塞或已取消的任务可以重试', 'PRTOWER_NOT_RETRYABLE')
+    const at = nowIso(this.now())
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || !RETRYABLE.has(current.status)) return
+      current.status = 'queued'
+      current.phase = 'queued'
+      current.error = null
+      current.summary = ''
+      current.finishedAt = null
+      current.currentSessionId = null
+      current.roundsUsed = 0
+      current.roundStartedAt = null
+      current.pendingKind = 'retry'
+      current.retryCount = (current.retryCount || 0) + 1
+      current.updatedAt = at
+    })
+    this.runtime.processedIdle.delete(taskId)
+    return { retried: true }
+  }
+
+  /** Add a repository watch bound to an existing DSH workspace or absolute directory. */
+  async addWatch(input) {
+    if (!input || typeof input !== 'object') throw new TowerError('缺少监控参数', 'PRTOWER_BAD_REQUEST')
+    const repo = normalizeRepo(input.repo)
+    const registry = this.service('workspaceRegistry')
+    if (!registry) throw new TowerError('DSH workspaceRegistry 服务不可用', 'PRTOWER_NO_WORKSPACE_REGISTRY')
+    let workspace
+    if (typeof input.workspaceId === 'string' && input.workspaceId.trim()) {
+      workspace = registry.get(input.workspaceId.trim())
+      if (!workspace) throw new TowerError('所选 DSH 工作区不存在', 'PRTOWER_WORKSPACE_MISSING')
+    } else {
+      workspace = await this.resolveWorkspace('', input.workspacePath)
+    }
+    let exists = true
+    try { await fs.access(workspace.path) } catch { exists = false }
+    if (!exists) throw new TowerError(`工作区目录不可访问：${workspace.path}`, 'PRTOWER_WORKSPACE_INVALID')
+    const branch = typeof input.branch === 'string' ? input.branch.trim() : ''
+    const at = nowIso(this.now())
+    const watch = {
+      id: newId('watch'),
+      repo,
+      workspaceId: workspace.id || '',
+      workspacePath: workspace.path,
+      workspaceTitle: workspace.title || path.basename(workspace.path),
+      branch,
+      enabled: true,
+      since: at,
+      createdAt: at,
+      updatedAt: at,
+      lastPolledAt: null,
+      lastError: null,
+    }
+    await this.store.mutate(draft => {
+      if (draft.watches.some(w => w.repo.toLowerCase() === repo.toLowerCase())) {
+        throw new TowerError('该仓库已在监控列表中', 'PRTOWER_DUPLICATE_WATCH')
+      }
+      draft.watches.push(watch)
+    })
+    // Kick an immediate poll in the background when the watcher is active.
+    if (this.store.snapshot().settings.enabled && !this.options.manualLoop) {
+      void this.pollAll().catch(error => this.warn(`initial poll failed: ${safeMessage(error)}`))
+    }
+    return watch
+  }
+
+  async updateWatch(watchId, patch) {
+    if (!patch || typeof patch !== 'object') throw new TowerError('缺少更新参数', 'PRTOWER_BAD_REQUEST')
+    let found = false
+    await this.store.mutate(draft => {
+      const watch = draft.watches.find(w => w.id === watchId)
+      if (!watch) return
+      found = true
+      const at = nowIso(this.now())
+      if (typeof patch.enabled === 'boolean') watch.enabled = patch.enabled
+      if (typeof patch.branch === 'string') watch.branch = patch.branch.trim()
+      if (patch.resetSince === true) watch.since = at
+      watch.updatedAt = at
+    })
+    if (!found) throw new TowerError('监控项不存在', 'PRTOWER_WATCH_MISSING')
+    if ('enabled' in patch && !this.options.manualLoop) void this.pollAll().catch(() => {})
+    return { updated: true }
+  }
+
+  async removeWatch(watchId) {
+    let removed = false
+    await this.store.mutate(draft => {
+      const before = draft.watches.length
+      draft.watches = draft.watches.filter(w => w.id !== watchId)
+      removed = draft.watches.length !== before
+    })
+    if (!removed) throw new TowerError('监控项不存在', 'PRTOWER_WATCH_MISSING')
+    return { removed: true }
+  }
+
+  /** Refresh the repository list through gh and cache it for the panel. */
+  async refreshRepos() {
+    this.syncCliCommands(this.store.snapshot().settings)
+    const auth = await this.github.authStatus()
+    this.runtime.githubAuth = auth
+    if (!auth.ready) {
+      const cache = { fetchedAt: nowIso(this.now()), items: [], error: auth.message || 'gh 未就绪', login: '' }
+      await this.store.mutate(draft => { draft.cache.repos = cache })
+      return cache
+    }
+    try {
+      const items = await this.github.listRepos(this.options.repoLimit || 300)
+      let login = ''
+      try { login = await this.github.currentLogin() } catch { /* login is decoration; list still works */ }
+      const cache = { fetchedAt: nowIso(this.now()), items, error: null, login }
+      await this.store.mutate(draft => { draft.cache.repos = cache })
+      return cache
+    } catch (error) {
+      const previous = this.store.snapshot().cache.repos || { items: [] }
+      const cache = { fetchedAt: nowIso(this.now()), items: previous.items || [], error: safeMessage(error, 600), login: '' }
+      await this.store.mutate(draft => { draft.cache.repos = cache })
+      return cache
+    }
+  }
+
+  /** Model, agent preset and permission preset catalog for the settings panel. */
+  async getCatalog() {
+    const out = {
+      groups: [],
+      defaultModel: null,
+      permissionPresets: [],
+      defaultPermission: 'danger-full-access',
+      reviewPermissionPresets: [],
+      agentPresets: [],
+      errors: {},
+    }
+    try {
+      const controller = this.service('modelController')
+      if (controller && typeof controller.catalog === 'function') {
+        const catalog = await controller.catalog()
+        out.groups = Array.isArray(catalog?.groups) ? catalog.groups : []
+        out.defaultModel = catalog?.default || null
+        if (Array.isArray(catalog?.failures) && catalog.failures.length > 0) {
+          out.errors.models = catalog.failures.map(failure => `${failure.id || failure.name || 'provider'}: ${failure.message || 'unavailable'}`).join('; ')
+        }
+      }
+    } catch (error) {
+      out.errors.models = safeMessage(error, 300)
+    }
+    // Some Web compositions omit the settings/controller package; build the same catalog from the live LLM registry.
+    if (out.groups.length === 0) {
+      try {
+        const llm = this.service('llm')
+        if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+          const providers = llm.listProviders()
+          if (Array.isArray(providers)) {
+            for (const provider of providers) {
+              try {
+                const models = await llm.listModels(provider.id)
+                const entries = []
+                for (const model of models || []) {
+                  let reasoning
+                  if (typeof llm.resolveModelInfo === 'function') {
+                    try {
+                      const resolved = await llm.resolveModelInfo(provider.id, model.id)
+                      if (resolved?.reasoning && Array.isArray(resolved.reasoning.efforts)) {
+                        reasoning = {
+                          efforts: resolved.reasoning.efforts.map(effort => ({ id: effort.id, name: effort.name || effort.id })),
+                          ...(resolved.reasoning.defaultEffort ? { defaultEffort: resolved.reasoning.defaultEffort } : {}),
+                        }
+                      }
+                    } catch {
+                      // Model metadata is optional; the model itself stays selectable.
+                    }
+                  }
+                  entries.push({
+                    id: model.id,
+                    name: model.name || model.id,
+                    description: model.description,
+                    ...(reasoning ? { reasoning } : {}),
+                  })
+                }
+                if (entries.length > 0) out.groups.push({ id: provider.id, name: provider.name || provider.id, models: entries })
+              } catch (error) {
+                const message = `${provider.id || provider.name || 'provider'}: ${safeMessage(error, 200)}`
+                out.errors.models = out.errors.models ? `${out.errors.models}; ${message}` : message
+              }
+            }
+            if (!out.errors.models) delete out.errors.models
+          }
+        }
+      } catch (error) {
+        out.errors.models = safeMessage(error, 300)
+      }
+    }
+    if (!out.defaultModel) {
+      try {
+        const defaults = this.service('agentDefaultModel')
+        if (defaults && typeof defaults.currentSelection === 'function') out.defaultModel = defaults.currentSelection()
+      } catch { /* optional */ }
+    }
+    try {
+      const permissions = this.service('permissionPresets')
+      if (permissions && typeof permissions.catalog === 'function') {
+        const catalog = permissions.catalog()
+        out.permissionPresets = Array.isArray(catalog?.options) ? catalog.options : []
+        out.defaultPermission = catalog?.defaultPreset || out.defaultPermission
+      }
+    } catch (error) {
+      out.errors.permissions = safeMessage(error, 300)
+    }
+    try {
+      const presets = this.service('agentPresets')
+      if (presets && typeof presets.list === 'function') {
+        const list = await presets.list()
+        const items = Array.isArray(list) ? list : Array.isArray(list?.presets) ? list.presets : Array.isArray(list?.items) ? list.items : []
+        out.agentPresets = items.map(item => ({
+          id: typeof item.id === 'string' ? item.id : String(item.name || item.id || ''),
+          name: typeof item.name === 'string' ? item.name : typeof item.title === 'string' ? item.title : String(item.id || item.name || ''),
+          description: typeof item.description === 'string' ? item.description : '',
+        })).filter(item => item.id)
+      }
+    } catch (error) {
+      out.errors.agentPresets = safeMessage(error, 300)
+    }
+    return out
+  }
+
+  async saveSettings(patch) {
+    const current = this.store.snapshot().settings
+    const next = validateSettingsPatch(current, patch)
+    await this.store.mutate(draft => { draft.settings = next })
+    this.syncCliCommands(next)
+    if (!this.options.manualLoop && next.enabled) void this.pollAll().catch(() => {})
+    return next
+  }
+
+  /** UI snapshot; only plain JSON, never secrets or internal handles. */
+  getSnapshot() {
+    const state = this.store.snapshot()
+    const tasks = Object.values(state.tasks)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 100)
+      .map(publicTask)
+    return {
+      settings: state.settings,
+      watches: state.watches,
+      tasks,
+      repos: state.cache.repos,
+      runtime: {
+        enabled: state.settings.enabled,
+        polling: this.runtime.polling,
+        lastTickAt: this.runtime.lastTickAt,
+        lastPollAt: state.runtime.lastPollAt || null,
+        lastPollError: state.runtime.lastPollError || null,
+        githubAuth: this.runtime.githubAuth,
+        stateDir: this.stateDir,
+        activeTaskCount: Object.values(state.tasks).filter(task => task.status === 'running').length,
+        queuedTaskCount: Object.values(state.tasks).filter(task => task.status === 'queued').length,
+        services: {
+          agents: Boolean(this.service('agents')),
+          workspaceRegistry: Boolean(this.service('workspaceRegistry')),
+          workingDirectory: Boolean(this.service('workingDirectory')),
+          permissionPresets: Boolean(this.service('permissionPresets')),
+          modelController: Boolean(this.service('modelController')),
+        },
+      },
+    }
+  }
+}

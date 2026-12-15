@@ -1,0 +1,5 @@
+# dsh-pr-tower bundle patch. Inserts one Host row; the browser half is served from ./client.js
+# through package.json dsh.client and registers the sidebar entry and main panel itself.
+- insert:
+    - id: dsh-pr-tower
+      name: 'dsh-pr-tower'

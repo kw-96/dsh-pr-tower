@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PR 防护塔",
+    "description": "监测 GitHub 新合入的 PR，在绑定的 DSH 工作区隔离 worktree 中自动创建会话，按“五层防护塔”完成审查、优化、修复与验证；单会话达到 50 轮后自动新建会话接力。",
+    "detail": "docs/DETAIL.md"
+  }
+}
