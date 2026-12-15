@@ -67,6 +67,7 @@ class FakeAgent {
 
   followup(message) {
     this.followups.push(message)
+    this.session.events.push({ type: 'user/message', data: { message } })
     this.status = 'running'
     this.env.sessionEvents.push({ agentId: this.id, type: 'followup', text: message.content?.[0]?.text || '' })
   }

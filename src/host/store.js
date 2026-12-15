@@ -103,6 +103,9 @@ function applySettingPatch(settings, patch) {
     if (['agentPreset', 'permissionPreset', 'reviewPermissionPreset', 'ghCommand', 'gitCommand', 'remote'].includes(key) && !value) {
       throw new TowerError(`${key} 不能为空`, 'PRTOWER_INVALID_SETTINGS')
     }
+    if (key === 'reviewPermissionPreset' && value !== 'read-only') {
+      throw new TowerError('仅审查模式强制使用 read-only 权限预设，不可改为其他值', 'PRTOWER_INVALID_SETTINGS')
+    }
     if (key === 'titlePrefix' && !value) {
       throw new TowerError('titlePrefix 不能为空', 'PRTOWER_INVALID_SETTINGS')
     }
