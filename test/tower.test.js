@@ -1430,3 +1430,110 @@ test('auto merge treats a missing fix PR (GH_NOT_FOUND) as terminal and never re
     await env.cleanup()
   }
 })
+
+test('auto merge records a PR closed before a Ready-failure recheck and never issues a merge', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 210, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 211, title: '[PR Tower] fix 210', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    const originalGet = env.gh.getPullRequest.bind(env.gh)
+    let reads = 0
+    env.gh.getPullRequest = async (repo, number, ...rest) => {
+      if (number === 211) {
+        reads += 1
+        if (reads === 2) {
+          const pr = env.gh.prs.get('kw-96/demo#211')
+          pr.state = 'closed'
+          pr.draft = false
+        }
+      }
+      return originalGet(repo, number, ...rest)
+    }
+    env.gh.markReady = async () => { throw new Error('head branch was deleted') }
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/211')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const after = service.store.snapshot().tasks[task.id]
+    assert.equal(after.fixPrState, 'closed')
+    assert.equal(after.fixPrDraft, false)
+    assert.equal(after.fixPrMergedAt, null)
+    assert.equal(after.autoMergeError, null)
+    assert.equal(after.autoMergeAttempts, 1)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false, 'a closed PR is never sent to merge')
+    await service.pollAll()
+    await service.reconcileAll()
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('turning autoMergeFixPr off aborts an in-flight Ready command and re-enabling uses a fresh signal', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 220, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 221, title: '[PR Tower] fix 220', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    let firstSignal = null
+    let enteredReady = false
+    const originalReady = env.gh.markReady.bind(env.gh)
+    env.gh.markReady = async (repo, number, options = {}) => {
+      if (number !== 221) return originalReady(repo, number, options)
+      firstSignal = options.signal
+      enteredReady = true
+      await new Promise((resolve, reject) => {
+        const abortError = () => Object.assign(new Error('aborted'), { code: 'GH_ABORTED' })
+        if (options.signal?.aborted) { reject(abortError()); return }
+        options.signal?.addEventListener('abort', () => reject(abortError()), { once: true })
+      })
+      return originalReady(repo, number, options)
+    }
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/221')
+    await service.reconcileAll()
+    await waitFor(() => enteredReady, 2000, 'Ready command to start')
+    assert.ok(firstSignal, 'automatic Ready forwards an AbortSignal')
+    await service.saveSettings({ autoMergeFixPr: false })
+    assert.equal(firstSignal.aborted, true, 'turning the switch off aborts the in-flight Ready command')
+    await service.kickAutoMerge()
+    let after = service.store.snapshot().tasks[task.id]
+    assert.equal(after.autoMergeAttempts, 1)
+    assert.equal(after.autoMergeError, null)
+    assert.equal(after.autoMergeTerminal, false)
+    assert.equal(env.gh.prs.get('kw-96/demo#221').merged, false)
+    assert.equal(env.gh.prs.get('kw-96/demo#221').draft, true)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+    assert.equal(service.getSnapshot().tasks.find(item => item.id === task.id).fixPrMerging, false)
+
+    let secondSignal = null
+    env.gh.markReady = async (repo, number, options = {}) => {
+      if (number === 221) secondSignal = options.signal
+      return originalReady(repo, number, options)
+    }
+    await service.saveSettings({ autoMergeFixPr: true })
+    await service.kickAutoMerge({ retryFailed: true })
+    after = service.store.snapshot().tasks[task.id]
+    assert.ok(secondSignal, 're-enabled automatic Ready passes a signal')
+    assert.notEqual(secondSignal, firstSignal, 'a later enable uses a fresh AbortController')
+    assert.equal(secondSignal.aborted, false)
+    assert.equal(after.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(after.fixPrState, 'merged')
+    assert.equal(after.autoMergeAttempts, 2)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
