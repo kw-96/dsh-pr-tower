@@ -45,7 +45,7 @@
 
 ## Host RPC
 
-`registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`、`mergeFixPr`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error } }`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
+`registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`、`mergeFixPr`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error: { code, message, details: {} } } }`；`details` 是 DSH connection RPC 客户端解码失败响应时的必需字段，缺失会被替换成 `connection: invalid server-response failure`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
 
 `mergeFixPr` 只接受状态为 `done` 且有 `fixPrUrl` 的任务，并校验 URL 仓库与任务仓库一致、`runtime.mergingTasks` 防并发；通过 `gh api` 读取修复 PR 当前状态（已合并则只补记状态；closed 等非 open 状态拒绝），Draft 时调用 `gh pr ready`，再以刚读取的 `headSha` 作为 `--match-head-commit` 调用 `gh pr merge --merge`（不删分支、不绕过保护），轮询确认 `merged=true` 后把 `fixPrMergedAt` 与 `fixPrMergeCommitSha` 持久化到任务。
 

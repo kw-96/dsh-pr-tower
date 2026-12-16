@@ -5,7 +5,8 @@ function ok(value) {
 }
 
 function fail(code, message) {
-  return { ok: false, error: { code: code === 'bad-request' ? 'bad-request' : 'internal', message } }
+  // DSH's connection RPC client requires every failure to carry a JSON-object `details` field.
+  return { ok: false, error: { code: code === 'bad-request' ? 'bad-request' : 'internal', message, details: {} } }
 }
 
 /**

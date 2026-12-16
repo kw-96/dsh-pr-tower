@@ -104,12 +104,15 @@ test('turns thrown errors and malformed JSON into visible RPC failures', async (
   assert.equal(failed.type, 'server-response')
   assert.equal(failed.result.ok, false)
   assert.equal(failed.result.error.message, 'duplicate watch')
+  assert.equal(typeof failed.result.error.details, 'object')
+  assert.deepEqual(failed.result.error.details, {})
   assert.ok(logs.some(line => line.includes('duplicate watch')))
 
   const badRequest = await route.fetch(new Request('http://127.0.0.1/api/prtower/addWatch', { method: 'POST', body: '{bad' }))
   const bad = await badRequest.json()
   assert.equal(bad.result.ok, false)
   assert.equal(bad.result.error.code, 'bad-request')
+  assert.deepEqual(bad.result.error.details, {})
 })
 
 test('reports false without connection.fetch and has no side effects', () => {
