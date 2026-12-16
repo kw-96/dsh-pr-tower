@@ -688,6 +688,7 @@ test('mergeFixPr validates task state and fix PR state, skips ready for a non-dr
     const callsBeforeClosed = env.gh.calls.length
     await assert.rejects(service.mergeFixPr(task.id), /closed|无法合并/)
     assert.ok(env.gh.calls.slice(callsBeforeClosed).every(([name]) => name !== 'merge' && name !== 'ready'))
+    assert.equal(service.store.snapshot().tasks[task.id].fixPrState, 'closed')
 
     // A PR URL outside the watched repository is rejected before any gh call.
     await service.store.mutate(draft => { draft.tasks[task.id].fixPrUrl = 'https://github.com/other/repo/pull/1' })
@@ -710,6 +711,60 @@ test('mergeFixPr validates task state and fix PR state, skips ready for a non-dr
     assert.equal(external.alreadyMerged, true)
     assert.ok(env.gh.calls.slice(callsBeforeExternal).every(([name]) => name !== 'merge' && name !== 'ready'))
     assert.equal(service.store.snapshot().tasks[task.id].fixPrMergedAt, '2026-12-15T12:40:00.000Z')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('pollAll syncs fix PR lifecycle so closed PRs hide their merge action and merged PRs record themselves', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 40, mergeCommitSha: 'c'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 41, title: '[PR Tower] fix 40', headBranch: 'pr-tower/fix-40-ccccccc', merged: false,
+      mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/41')
+    await service.reconcileAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrState, null)
+
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrState, 'open')
+    assert.equal(task.fixPrDraft, true)
+    assert.equal(task.fixPrMergedAt, null)
+    assert.equal(service.getSnapshot().tasks.find(item => item.id === task.id).fixPrState, 'open')
+
+    const pr = env.gh.prs.get('kw-96/demo#41')
+    pr.draft = false
+    await service.pollAll()
+    assert.equal(service.store.snapshot().tasks[task.id].fixPrDraft, false)
+
+    pr.state = 'closed'
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrState, 'closed')
+    assert.equal(task.fixPrMergedAt, null)
+    assert.equal(task.fixPrDraft, false)
+    assert.equal(service.getSnapshot().tasks.find(item => item.id === task.id).fixPrState, 'closed')
+    assert.ok(!env.gh.calls.some(([name]) => name === 'merge' || name === 'ready'), 'syncing state never calls merge or ready')
+
+    // A PR merged on GitHub reports state=closed with merged=true; merged must win over closed.
+    pr.merged = true
+    pr.mergedAt = '2026-12-16T03:00:00.000Z'
+    pr.mergeCommitSha = '9'.repeat(40)
+    // Re-open the local state so the merged transition is observed by the next sync.
+    await service.store.mutate(draft => { draft.tasks[task.id].fixPrState = 'open'; draft.tasks[task.id].fixPrMergedAt = null })
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrState, 'merged')
+    assert.equal(task.fixPrMergedAt, '2026-12-16T03:00:00.000Z')
+    assert.equal(task.fixPrMergeCommitSha, '9'.repeat(40))
   } finally {
     await service.stop()
     await env.cleanup()

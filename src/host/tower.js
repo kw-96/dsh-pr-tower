@@ -76,6 +76,8 @@ function publicTask(task) {
     fixPrUrl: task.fixPrUrl || null,
     fixPrMergedAt: task.fixPrMergedAt || null,
     fixPrMergeCommitSha: task.fixPrMergeCommitSha || null,
+    fixPrState: task.fixPrState || null,
+    fixPrDraft: task.fixPrDraft === undefined ? null : task.fixPrDraft,
     sessionIds: task.sessionIds || [],
     currentSessionId: task.currentSessionId || null,
     previousSessionIds: task.previousSessionIds || [],
@@ -328,6 +330,9 @@ export class PrTowerService {
           await this.recordWatchError(watch.id, message)
         }
       }
+      // Fix PRs are created outside the watcher; refresh their real GitHub state so closed/merged
+      // PRs never keep showing a misleading merge button in the task list.
+      await this.syncFixPrStates()
       const firstError = summary.errors.length ? `${summary.errors.length} 个仓库轮询失败：${summary.errors[0].message}` : null
       await this.recordPollFinished(firstError)
       return summary
@@ -439,6 +444,8 @@ export class PrTowerService {
         fixPrUrl: null,
         fixPrMergedAt: null,
         fixPrMergeCommitSha: null,
+        fixPrState: null,
+        fixPrDraft: null,
         createdAt,
         updatedAt: createdAt,
         startedAt: null,
@@ -1041,9 +1048,51 @@ export class PrTowerService {
       if (!current) return
       current.fixPrMergedAt = at
       current.fixPrMergeCommitSha = pr.mergeCommitSha || current.fixPrMergeCommitSha || null
+      current.fixPrState = 'merged'
+      current.fixPrDraft = false
       current.updatedAt = at
     })
     return at
+  }
+
+  /** Record an authoritative open/closed state reported by GitHub for a task's fix PR. */
+  async recordFixPrState(taskId, state, pr) {
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || current.fixPrMergedAt) return
+      current.fixPrState = state
+      current.fixPrDraft = pr && pr.draft === true
+      current.fixPrStateCheckedAt = nowIso(this.now())
+    })
+  }
+
+  /**
+   * Refresh fix PR lifecycle state for completed tasks whose PR is not known to be closed or merged.
+   * Per-task failures are logged and never fail the repository poll.
+   */
+  async syncFixPrStates() {
+    const state = this.store.snapshot()
+    if (!this.github) return
+    const candidates = Object.values(state.tasks).filter(task => task.fixPrUrl && task.status === 'done'
+      && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
+      && !this.runtime.mergingTasks.has(task.id))
+    if (candidates.length === 0) return
+    this.syncCliCommands(state.settings)
+    for (const task of candidates) {
+      const parsed = parsePullRequestUrl(task.fixPrUrl)
+      if (!parsed || parsed.repo.toLowerCase() !== task.repo.toLowerCase()) continue
+      try {
+        const pr = await this.github.getPullRequest(task.repo, parsed.number)
+        if (this.runtime.mergingTasks.has(task.id)) continue
+        const latest = this.store.snapshot().tasks[task.id]
+        if (!latest || latest.fixPrUrl !== task.fixPrUrl || latest.fixPrMergedAt) continue
+        if (pr.merged || pr.state === 'merged') await this.recordFixPrMerged(task.id, pr)
+        else if (pr.state === 'closed') await this.recordFixPrState(task.id, 'closed', pr)
+        else await this.recordFixPrState(task.id, 'open', pr)
+      } catch (error) {
+        this.warn(`sync fix PR ${task.fixPrUrl} failed: ${safeMessage(error, 200)}`)
+      }
+    }
   }
 
   /**
@@ -1071,8 +1120,10 @@ export class PrTowerService {
         return { merged: true, alreadyMerged: true, mergedAt }
       }
       if (pr.state !== undefined && pr.state !== 'open') {
+        if (pr.state === 'closed') await this.recordFixPrState(taskId, 'closed', pr)
         throw new TowerError(`修复 PR 当前状态为 ${pr.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
       }
+      await this.recordFixPrState(taskId, 'open', pr)
       if (pr.draft) {
         try {
           await this.github.markReady(task.repo, parsed.number)

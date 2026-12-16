@@ -106,6 +106,8 @@ window.__ModuleLoader__.load({
       'tasks.retryDone': '任务已重新排队',
       'tasks.fixPr': '修复 PR',
       'tasks.fixPrMerged': '修复 PR（已合并）',
+      'tasks.fixPrClosed': '修复 PR（已关闭）',
+      'tasks.fixPrDraft': '修复 PR（Draft）',
       'tasks.mergeFixPr': '合并修复 PR',
       'tasks.mergeConfirmTitle': '合并修复 PR',
       'tasks.mergeConfirmText': '确认合并修复 PR？\n{url}\n如果它是 Draft，会先自动标记为 Ready，再合并当前 head 提交；分支保护和必需检查仍会生效。',
@@ -300,6 +302,8 @@ window.__ModuleLoader__.load({
       'tasks.retryDone': 'Task queued again',
       'tasks.fixPr': 'Fix PR',
       'tasks.fixPrMerged': 'Fix PR (merged)',
+      'tasks.fixPrClosed': 'Fix PR (closed)',
+      'tasks.fixPrDraft': 'Fix PR (Draft)',
       'tasks.mergeFixPr': 'Merge fix PR',
       'tasks.mergeConfirmTitle': 'Merge fix PR',
       'tasks.mergeConfirmText': 'Merge this fix PR?\n{url}\nIf it is a Draft it will be marked ready first, then the current head commit is merged; branch protections and required checks still apply.',
@@ -928,7 +932,7 @@ window.__ModuleLoader__.load({
             setMergingTaskId(task.id)
             try {
               const res = await api.call('mergeFixPr', { id: task.id })
-              if (!res.ok) { notify('err', res.message || t('common.failed')); return }
+              if (!res.ok) { await refreshState(); notify('err', res.message || t('common.failed')); return }
               await refreshState()
               notify('ok', res.value && res.value.alreadyMerged ? t('tasks.mergeAlreadyDone') : t('tasks.mergeDone'))
             } catch (error) {
@@ -1067,6 +1071,10 @@ window.__ModuleLoader__.load({
         const sessions = Array.isArray(task.sessionIds) ? task.sessionIds : []
         const shownSummary = task.summary || task.lastSummary || ''
         const fullPath = task.worktreePath || task.workspacePath || ''
+        const fixPrLabel = (task.fixPrMergedAt || task.fixPrState === 'merged') ? t('tasks.fixPrMerged')
+          : task.fixPrState === 'closed' ? t('tasks.fixPrClosed')
+            : task.fixPrDraft === true ? t('tasks.fixPrDraft') : t('tasks.fixPr')
+        const canMergeFixPr = Boolean(task.fixPrUrl) && task.status === 'done' && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
         return h('div', { key: task.id, className: 'prt-card' },
           h('div', { className: 'prt-taskHead' },
             h('div', { style: { minWidth: 0, flex: '1 1 340px' } },
@@ -1082,8 +1090,8 @@ window.__ModuleLoader__.load({
               h('div', { className: 'prt-path', title: fullPath }, tpl(t, 'tasks.workspace', { path: shortPath(fullPath) }))),
             h('div', { className: 'prt-row' },
               h(Pill, { tone: statusTone(task.status), dot: true }, t('status.' + (task.phase === 'preparing' ? 'preparing' : task.status))),
-              task.fixPrUrl ? h('a', { className: 'prt-link prt-small', href: task.fixPrUrl, target: '_blank', rel: 'noreferrer noopener' }, (task.fixPrMergedAt ? t('tasks.fixPrMerged') : t('tasks.fixPr')) + ' ↗') : null,
-              task.fixPrUrl && task.status === 'done' && !task.fixPrMergedAt
+              task.fixPrUrl ? h('a', { className: 'prt-link prt-small', href: task.fixPrUrl, target: '_blank', rel: 'noreferrer noopener' }, fixPrLabel + ' ↗') : null,
+              canMergeFixPr
                 ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--primary', disabled: mergingTaskId !== null, onClick: () => mergeFixPr(task) }, mergingTaskId === task.id ? h(Spinner) : null, mergingTaskId === task.id ? t('tasks.merging') : t('tasks.mergeFixPr'))
                 : null,
               !isFinished
