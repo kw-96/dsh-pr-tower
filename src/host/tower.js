@@ -196,7 +196,7 @@ export class PrTowerService {
       clearTimeout(this.runtime.tickTimer)
       this.runtime.tickTimer = null
     }
-    try { this.runtime.autoMergeAbort.abort() } catch { /* already aborted */ }
+    this.abortInFlightAutoMerge()
     if (this.runtime.autoMergeSweep) {
       try {
         await this.runtime.autoMergeSweep
@@ -1141,6 +1141,12 @@ export class PrTowerService {
     void this.kickAutoMerge(options).catch(error => this.warn(`auto merge sweep failed: ${safeMessage(error)}`))
   }
 
+  /** Abort in-flight automatic merge commands/waits and rotate the controller so a later re-enable starts fresh. */
+  abortInFlightAutoMerge() {
+    try { this.runtime.autoMergeAbort.abort() } catch { /* already aborted */ }
+    this.runtime.autoMergeAbort = new AbortController()
+  }
+
   /**
    * Run the automatic fix PR merge worker. Sweeps are single-flight; a poll requesting retryFailed
    * queues one follow-up pass after the current sweep instead of starting a concurrent one.
@@ -1335,12 +1341,16 @@ export class PrTowerService {
           ensureAutoAllowed()
           // A human may have marked it ready between our read and the command; re-check before failing.
           const again = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
-          if (again.draft) throw readyError
           pr = again
           if (pr.merged) {
             const mergedAt = await this.recordFixPrMerged(taskId, pr)
             return { merged: true, alreadyMerged: true, mergedAt }
           }
+          if (pr.state !== undefined && pr.state !== 'open') {
+            if (pr.state === 'closed') await this.recordFixPrState(taskId, 'closed', pr)
+            throw new TowerError(`修复 PR 当前状态为 ${pr.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
+          }
+          if (pr.draft) throw readyError
           await this.recordFixPrState(taskId, 'open', pr)
         } else {
           pr = { ...pr, draft: false }
@@ -1589,6 +1599,8 @@ export class PrTowerService {
     const next = validateSettingsPatch(current, patch)
     await this.store.mutate(draft => { draft.settings = next })
     this.syncCliCommands(next)
+    const deactivatingAutoMerge = current.enabled && current.autoMergeFixPr && (!next.enabled || !next.autoMergeFixPr)
+    if (deactivatingAutoMerge) this.abortInFlightAutoMerge()
     const activatingAutoMerge = next.enabled && next.autoMergeFixPr && (!current.enabled || !current.autoMergeFixPr)
     if (activatingAutoMerge) {
       // Re-enabling is an explicit user decision: give terminal failures one fresh evaluation.
