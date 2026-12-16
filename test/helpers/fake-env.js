@@ -144,6 +144,7 @@ class FakeGh {
     this.failGet = null
     this.auth = { ready: true, version: 'gh test 2.100.0', message: null }
     this.calls = []
+    this.failMerge = null
   }
 
   setPull(repo, pr) {
@@ -167,7 +168,7 @@ class FakeGh {
     if (this.failGet) throw this.failGet
     const pr = this.prs.get(`${repo}#${number}`)
     if (!pr) throw new Error(`missing PR ${repo}#${number}`)
-    return { ...pr, state: pr.state || (pr.merged ? 'merged' : 'open'), draft: pr.draft === true, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
+    return { ...pr, state: pr.state || (pr.merged ? 'merged' : 'open'), draft: pr.draft === true, headRepo: pr.headRepo === undefined ? repo : pr.headRepo, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
   }
   async markReady(repo, number) {
     this.calls.push(['ready', repo, number])
@@ -185,6 +186,7 @@ class FakeGh {
     if (pr.state && pr.state !== 'open') throw new Error(`Pull request is ${pr.state}`)
     if (pr.draft) throw new Error('Pull Request is still a draft')
     if (matchHeadSha && pr.headSha !== matchHeadSha) throw new Error('Head commit did not match')
+    if (this.failMerge) throw this.failMerge
     pr.merged = true
     pr.state = 'merged'
     pr.draft = false

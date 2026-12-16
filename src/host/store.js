@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   permissionPreset: 'danger-full-access',
   reviewPermissionPreset: 'read-only',
   autoApprove: true,
+  autoMergeFixPr: false,
   maxRounds: 50,
   maxHandoffs: 2,
   maxConcurrentTasks: 1,
@@ -71,7 +72,7 @@ function applySettingPatch(settings, patch) {
     if (!(key in DEFAULT_SETTINGS)) throw new TowerError(`未知设置项：${key}`, 'PRTOWER_INVALID_SETTINGS')
   }
   const next = { ...settings }
-  for (const key of ['enabled', 'autoApprove']) {
+  for (const key of ['enabled', 'autoApprove', 'autoMergeFixPr']) {
     if (patch[key] !== undefined) {
       if (typeof patch[key] !== 'boolean') throw new TowerError(`${key} 必须是布尔值`, 'PRTOWER_INVALID_SETTINGS')
       next[key] = patch[key]
@@ -143,7 +144,10 @@ export function normalizeState(raw) {
   const state = base
   if (isRecord(raw.settings)) {
     try {
-      state.settings = applySettingPatch(state.settings, raw.settings)
+      // Older releases do not know fields added by newer ones; ignore unknown keys instead of
+      // discarding the user's whole settings block. Invalid values for known keys still recover to defaults.
+      const known = Object.fromEntries(Object.entries(raw.settings).filter(([key]) => key in DEFAULT_SETTINGS))
+      state.settings = applySettingPatch(state.settings, known)
     } catch {
       // A single corrupt setting must not brick the watcher; recover to defaults and keep state readable.
       state.settings = { ...DEFAULT_SETTINGS }
