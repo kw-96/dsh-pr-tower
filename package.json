@@ -3,6 +3,27 @@
   "version": "0.1.5",
   "description": "PR 防护塔：监测 GitHub 新合入 PR，在隔离 worktree 自动创建 DSH 会话完成审查、优化、修复、验证与 50 轮接力。",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kw-96/dsh-pr-tower.git"
+  },
+  "homepage": "https://github.com/kw-96/dsh-pr-tower#readme",
+  "bugs": {
+    "url": "https://github.com/kw-96/dsh-pr-tower/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "github",
+    "pull-request",
+    "code-review",
+    "automation"
+  ],
+  "author": "kw-96",
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
