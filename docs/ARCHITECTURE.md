@@ -39,7 +39,7 @@
 
 ## 持久化状态
 
-`state.json` 顶层字段：`version`、`settings`、`watches[]`、`tasks{}`、`dismissed{}`、`cache.repos`、`runtime`。任务记录保存 PR 元数据、隔离 worktree/分支（仅审查模式 `fixBranch` 为 `null`）、会话 id 链、当前会话、轮次/接力/重试计数、`roundStartedEventCount`、最近摘要、结果摘要、错误、交接记录与修复 PR URL；同时快照创建时的 `maxRounds`/`maxHandoffs`、`agentPreset`、`permissionPreset`、`reviewPermissionPreset`、`provider`/`model`/`reasoningEffort`、`autoApprove`、`roundTimeoutMinutes`，保证任务执行期间不受全局设置修改影响。插件状态只包含非敏感元数据；不保存 token。
+`state.json` 顶层字段：`version`、`settings`、`watches[]`、`tasks{}`、`dismissed{}`、`cache.repos`、`runtime`。任务记录保存 PR 元数据、隔离 worktree/分支（仅审查模式 `fixBranch` 为 `null`）、会话 id 链、当前会话、轮次/接力/重试计数、`roundStartedEventCount`、最近摘要、结果摘要、错误、交接记录与修复 PR URL，以及修复 PR 的生命周期字段 `fixPrState`（open/closed/merged）、`fixPrDraft`、`fixPrMergedAt`、`fixPrMergeCommitSha`、`fixPrStateCheckedAt`；同时快照创建时的 `maxRounds`/`maxHandoffs`、`agentPreset`、`permissionPreset`、`reviewPermissionPreset`、`provider`/`model`/`reasoningEffort`、`autoApprove`、`roundTimeoutMinutes`，保证任务执行期间不受全局设置修改影响。插件状态只包含非敏感元数据；不保存 token。
 
 `StateStore.mutate(fn)` 在深拷贝草稿上执行变更，成功写入临时文件并 `rename` 原子替换后才发布内存状态；所有写操作串行，失败不会破坏上一次已提交状态。
 
@@ -47,7 +47,7 @@
 
 `registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`、`mergeFixPr`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error: { code, message, details: {} } } }`；`details` 是 DSH connection RPC 客户端解码失败响应时的必需字段，缺失会被替换成 `connection: invalid server-response failure`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
 
-`mergeFixPr` 只接受状态为 `done` 且有 `fixPrUrl` 的任务，并校验 URL 仓库与任务仓库一致、`runtime.mergingTasks` 防并发；通过 `gh api` 读取修复 PR 当前状态（已合并则只补记状态；closed 等非 open 状态拒绝），Draft 时调用 `gh pr ready`，再以刚读取的 `headSha` 作为 `--match-head-commit` 调用 `gh pr merge --merge`（不删分支、不绕过保护），轮询确认 `merged=true` 后把 `fixPrMergedAt` 与 `fixPrMergeCommitSha` 持久化到任务。
+`mergeFixPr` 只接受状态为 `done` 且有 `fixPrUrl` 的任务，并校验 URL 仓库与任务仓库一致、`runtime.mergingTasks` 防并发；通过 `gh api` 读取修复 PR 当前状态（已合并则只补记状态；closed 等非 open 状态拒绝并记录 `fixPrState=closed`），Draft 时调用 `gh pr ready`，再以刚读取的 `headSha` 作为 `--match-head-commit` 调用 `gh pr merge --merge`（不删分支、不绕过保护），轮询确认 `merged=true` 后把 `fixPrMergedAt`、`fixPrMergeCommitSha`、`fixPrState=merged` 持久化到任务。每次 `pollAll` 还会对已完成、有修复 PR、且状态不是 closed/merged 的任务执行 `syncFixPrStates()`，把真实 open/Draft/closed/merged 写回 `fixPrState`/`fixPrDraft`；状态同步失败只记日志不影响轮询。
 
 ### Client 交互约定（0.1.3）
 
