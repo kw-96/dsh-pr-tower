@@ -15,6 +15,11 @@ import {
 
 const FINISHED = new Set(['done', 'blocked', 'error', 'cancelled'])
 const RETRYABLE = new Set(['error', 'blocked', 'cancelled'])
+const AUTO_MERGE_TERMINAL_CODES = new Set([
+  'PRTOWER_TASK_MISSING', 'PRTOWER_NO_FIX_PR', 'PRTOWER_NOT_MERGEABLE', 'PRTOWER_FIX_PR_MISMATCH',
+  'PRTOWER_FIX_PR_HEAD_REPO_MISMATCH', 'PRTOWER_FIX_PR_BRANCH_MISMATCH', 'PRTOWER_FIX_PR_BASE_MISMATCH',
+  'PRTOWER_PR_HEAD_MISSING', 'PRTOWER_PR_NOT_OPEN', 'GH_NOT_FOUND',
+])
 
 /** @param {any} resource */
 async function disposeAsync(resource) {
@@ -78,6 +83,11 @@ function publicTask(task) {
     fixPrMergeCommitSha: task.fixPrMergeCommitSha || null,
     fixPrState: task.fixPrState || null,
     fixPrDraft: task.fixPrDraft === undefined ? null : task.fixPrDraft,
+    autoMergeRequestedAt: task.autoMergeRequestedAt || null,
+    autoMergeAttemptedAt: task.autoMergeAttemptedAt || null,
+    autoMergeAttempts: task.autoMergeAttempts || 0,
+    autoMergeError: task.autoMergeError || null,
+    autoMergeTerminal: task.autoMergeTerminal === true,
     sessionIds: task.sessionIds || [],
     currentSessionId: task.currentSessionId || null,
     previousSessionIds: task.previousSessionIds || [],
@@ -133,6 +143,9 @@ export class PrTowerService {
       processedIdle: new Map(),
       handles: new Map(),
       mergingTasks: new Set(),
+      autoMergeSweep: null,
+      autoMergeRetryRequested: false,
+      autoMergeAbort: new AbortController(),
     }
     this.ready = null
   }
@@ -182,6 +195,14 @@ export class PrTowerService {
     if (this.runtime.tickTimer) {
       clearTimeout(this.runtime.tickTimer)
       this.runtime.tickTimer = null
+    }
+    try { this.runtime.autoMergeAbort.abort() } catch { /* already aborted */ }
+    if (this.runtime.autoMergeSweep) {
+      try {
+        await this.runtime.autoMergeSweep
+      } catch (error) {
+        this.warn(`auto merge sweep stopped with an error: ${safeMessage(error)}`)
+      }
     }
     for (const sessionId of [...this.runtime.handles.keys()]) await this.disposeAgent(sessionId)
     try { await this.store.flush() } catch { /* shutdown is best effort */ }
@@ -333,6 +354,7 @@ export class PrTowerService {
       // Fix PRs are created outside the watcher; refresh their real GitHub state so closed/merged
       // PRs never keep showing a misleading merge button in the task list.
       await this.syncFixPrStates()
+      this.requestAutoMerge({ retryFailed: true })
       const firstError = summary.errors.length ? `${summary.errors.length} 个仓库轮询失败：${summary.errors[0].message}` : null
       await this.recordPollFinished(firstError)
       return summary
@@ -446,6 +468,11 @@ export class PrTowerService {
         fixPrMergeCommitSha: null,
         fixPrState: null,
         fixPrDraft: null,
+        autoMergeRequestedAt: null,
+        autoMergeAttemptedAt: null,
+        autoMergeAttempts: 0,
+        autoMergeError: null,
+        autoMergeTerminal: false,
         createdAt,
         updatedAt: createdAt,
         startedAt: null,
@@ -740,6 +767,7 @@ export class PrTowerService {
         this.warn(`reconcile task ${task.id} failed: ${safeMessage(error)}`)
       }
     }
+    this.requestAutoMerge()
   }
 
   /** Resume an Agent on a persisted session after a Host restart / plugin reload. */
@@ -901,6 +929,12 @@ export class PrTowerService {
       task.finishedAt = at
       task.updatedAt = at
       if (fixPrUrl) task.fixPrUrl = fixPrUrl
+      if (status === 'done' && task.fixPrUrl && task.mode !== 'review' && task.fixBranch && task.baseBranch
+        && draft.settings.enabled && draft.settings.autoMergeFixPr && !task.autoMergeRequestedAt) {
+        task.autoMergeRequestedAt = at
+        task.autoMergeError = null
+        task.autoMergeTerminal = false
+      }
     })
     if (changed) await this.disposeAgent(sessionId)
     this.info(`task ${taskId} ${status}`)
@@ -1050,6 +1084,8 @@ export class PrTowerService {
       current.fixPrMergeCommitSha = pr.mergeCommitSha || current.fixPrMergeCommitSha || null
       current.fixPrState = 'merged'
       current.fixPrDraft = false
+      current.autoMergeError = null
+      current.autoMergeTerminal = false
       current.updatedAt = at
     })
     return at
@@ -1063,6 +1099,10 @@ export class PrTowerService {
       current.fixPrState = state
       current.fixPrDraft = pr && pr.draft === true
       current.fixPrStateCheckedAt = nowIso(this.now())
+      if (state === 'closed') {
+        current.autoMergeError = null
+        current.autoMergeTerminal = false
+      }
     })
   }
 
@@ -1095,17 +1135,150 @@ export class PrTowerService {
     }
   }
 
+  /** Start the automatic merge worker without blocking the caller; failures are logged. */
+  requestAutoMerge(options = {}) {
+    if (this.runtime.stopped) return
+    void this.kickAutoMerge(options).catch(error => this.warn(`auto merge sweep failed: ${safeMessage(error)}`))
+  }
+
+  /**
+   * Run the automatic fix PR merge worker. Sweeps are single-flight; a poll requesting retryFailed
+   * queues one follow-up pass after the current sweep instead of starting a concurrent one.
+   * Callers that must not block on GitHub I/O should use requestAutoMerge().
+   * @param {{ retryFailed?: boolean }} [options]
+   */
+  kickAutoMerge(options = {}) {
+    if (this.runtime.stopped) return Promise.resolve({ attempted: 0, merged: 0 })
+    if (options.retryFailed === true) this.runtime.autoMergeRetryRequested = true
+    if (!this.runtime.autoMergeSweep) {
+      this.runtime.autoMergeSweep = (async () => {
+        try {
+          do {
+            const retryFailed = this.runtime.autoMergeRetryRequested === true
+            this.runtime.autoMergeRetryRequested = false
+            await this.runAutoMergeSweep({ retryFailed })
+          } while (this.runtime.autoMergeRetryRequested === true && !this.runtime.stopped)
+        } finally {
+          this.runtime.autoMergeSweep = null
+        }
+      })()
+    }
+    return this.runtime.autoMergeSweep
+  }
+
+  /**
+   * Merge fix PRs that were explicitly marked for automatic merging when their task completed.
+   * The setting is read live, so switching it off stops new attempts; earlier completed tasks
+   * are never picked up retroactively.
+   */
+  async runAutoMergeSweep({ retryFailed = false } = {}) {
+    const initial = this.store.snapshot()
+    if (this.runtime.stopped || !initial.settings.enabled || !initial.settings.autoMergeFixPr) return { attempted: 0, merged: 0 }
+    this.syncCliCommands(initial.settings)
+    const candidates = Object.values(initial.tasks).filter(task => task.status === 'done' && task.fixPrUrl
+      && task.autoMergeRequestedAt && !task.fixPrMergedAt
+      && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
+      && task.autoMergeTerminal !== true
+      && !this.runtime.mergingTasks.has(task.id)
+      && (retryFailed || !task.autoMergeError))
+    let attempted = 0
+    let merged = 0
+    for (const candidate of candidates) {
+      if (this.runtime.stopped) break
+      const state = this.store.snapshot()
+      if (!state.settings.enabled || !state.settings.autoMergeFixPr) break
+      const task = state.tasks[candidate.id]
+      if (!task || task.status !== 'done' || !task.fixPrUrl || !task.autoMergeRequestedAt
+        || task.fixPrMergedAt || task.fixPrState === 'closed' || task.fixPrState === 'merged'
+        || task.autoMergeTerminal === true || this.runtime.mergingTasks.has(task.id)
+        || (!retryFailed && task.autoMergeError)) continue
+      attempted += 1
+      try {
+        const result = await this.mergeFixPr(task.id, { auto: true })
+        if (result && result.merged) merged += 1
+      } catch (error) {
+        const liveSettings = this.store.snapshot().settings
+        if (error?.code === 'PRTOWER_AUTO_MERGE_ABORTED' || this.runtime.stopped
+          || !liveSettings.enabled || !liveSettings.autoMergeFixPr) {
+          this.info(`auto merge fix PR for task ${task.id} stopped`)
+          continue
+        }
+        const message = safeMessage(error, 800)
+        const terminal = typeof error?.code === 'string' && AUTO_MERGE_TERMINAL_CODES.has(error.code)
+        const latest = this.store.snapshot().tasks[task.id]
+        if (latest && !latest.fixPrMergedAt && latest.fixPrState !== 'closed') {
+          await this.store.mutate(draft => {
+            const current = draft.tasks[task.id]
+            if (!current || current.fixPrMergedAt || current.fixPrState === 'closed') return
+            current.autoMergeError = message
+            current.autoMergeTerminal = terminal
+            current.updatedAt = nowIso(this.now())
+          })
+        }
+        this.warn(`auto merge fix PR for task ${task.id} failed: ${message}`)
+      }
+    }
+    return { attempted, merged }
+  }
+
   /**
    * User-triggered merge of a completed task's fix PR. A Draft PR is marked ready first;
    * the merge is pinned to the head commit that was inspected and respects GitHub branch protections.
+   * With `{ auto: true }`, the caller is the opt-in automatic worker and the PR must come from
+   * the task's own repository, plugin-created fix branch, and target the task's base branch.
+   * @param {string} taskId
+   * @param {{ auto?: boolean }} [options]
    */
-  async mergeFixPr(taskId) {
+  async mergeFixPr(taskId, options = {}) {
+    const auto = options.auto === true
+    const autoSignal = auto ? this.runtime.autoMergeAbort.signal : null
+    const ghOptions = autoSignal ? { signal: autoSignal } : undefined
+    const abortAuto = () => {
+      throw new TowerError('自动合并已停止或关闭，已中止', 'PRTOWER_AUTO_MERGE_ABORTED')
+    }
+    const ensureAutoAllowed = () => {
+      if (!auto) return
+      const live = this.store.snapshot().settings
+      if (this.runtime.stopped || autoSignal.aborted || !live.enabled || !live.autoMergeFixPr) abortAuto()
+    }
+    const callGithub = async call => {
+      try {
+        return await call()
+      } catch (error) {
+        if (auto && (this.runtime.stopped || autoSignal.aborted || error?.code === 'GH_ABORTED')) abortAuto()
+        throw error
+      }
+    }
+    const waitForConfirmation = ms => {
+      if (!auto) return new Promise(resolve => setTimeout(resolve, ms))
+      return new Promise((resolve, reject) => {
+        if (autoSignal.aborted) {
+          reject(new TowerError('自动合并已停止或关闭，已中止', 'PRTOWER_AUTO_MERGE_ABORTED'))
+          return
+        }
+        const onAbort = () => {
+          clearTimeout(timer)
+          reject(new TowerError('自动合并已停止或关闭，已中止', 'PRTOWER_AUTO_MERGE_ABORTED'))
+        }
+        const timer = setTimeout(() => {
+          autoSignal.removeEventListener('abort', onAbort)
+          resolve()
+        }, ms)
+        autoSignal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
     const state = this.store.snapshot()
     const task = state.tasks[taskId]
     if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
     if (task.fixPrMergedAt) return { merged: true, alreadyMerged: true, mergedAt: task.fixPrMergedAt }
     if (!task.fixPrUrl) throw new TowerError('该任务没有修复 PR', 'PRTOWER_NO_FIX_PR')
     if (task.status !== 'done') throw new TowerError('只有已完成的修复任务可以合并修复 PR', 'PRTOWER_NOT_MERGEABLE')
+    if (auto) {
+      if (task.mode === 'review') throw new TowerError('仅审查任务不会自动合并修复 PR', 'PRTOWER_NOT_MERGEABLE')
+      if (!task.fixBranch) throw new TowerError('任务缺少修复分支，无法自动合并修复 PR', 'PRTOWER_FIX_PR_MISMATCH')
+      if (!task.baseBranch) throw new TowerError('任务缺少目标分支，无法自动合并修复 PR', 'PRTOWER_FIX_PR_BASE_MISMATCH')
+      if (this.runtime.stopped || autoSignal.aborted) abortAuto()
+    }
     const parsed = parsePullRequestUrl(task.fixPrUrl)
     if (!parsed || parsed.repo.toLowerCase() !== task.repo.toLowerCase()) {
       throw new TowerError('修复 PR 链接不属于当前任务的仓库，已拒绝合并', 'PRTOWER_FIX_PR_MISMATCH')
@@ -1114,7 +1287,31 @@ export class PrTowerService {
     this.runtime.mergingTasks.add(taskId)
     try {
       this.syncCliCommands(state.settings)
-      let pr = await this.github.getPullRequest(task.repo, parsed.number)
+      if (auto) {
+        await this.store.mutate(draft => {
+          const current = draft.tasks[taskId]
+          if (!current) return
+          const at = nowIso(this.now())
+          current.autoMergeAttemptedAt = at
+          current.autoMergeAttempts = (current.autoMergeAttempts || 0) + 1
+          current.autoMergeError = null
+          current.autoMergeTerminal = false
+          current.updatedAt = at
+        })
+        ensureAutoAllowed()
+      }
+      let pr = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
+      if (auto) {
+        if (!pr.headRepo || pr.headRepo.toLowerCase() !== task.repo.toLowerCase()) {
+          throw new TowerError(`修复 PR 的源仓库 ${pr.headRepo || '（未知）'} 不是当前任务仓库 ${task.repo}，已拒绝自动合并`, 'PRTOWER_FIX_PR_HEAD_REPO_MISMATCH')
+        }
+        if (pr.headBranch !== task.fixBranch) {
+          throw new TowerError(`修复 PR 的源分支 ${pr.headBranch || '（未知）'} 与当前任务分支 ${task.fixBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BRANCH_MISMATCH')
+        }
+        if (!pr.baseBranch || pr.baseBranch !== task.baseBranch) {
+          throw new TowerError(`修复 PR 的目标分支 ${pr.baseBranch || '（未知）'} 与任务目标分支 ${task.baseBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BASE_MISMATCH')
+        }
+      }
       if (pr.merged) {
         const mergedAt = await this.recordFixPrMerged(taskId, pr)
         return { merged: true, alreadyMerged: true, mergedAt }
@@ -1123,29 +1320,43 @@ export class PrTowerService {
         if (pr.state === 'closed') await this.recordFixPrState(taskId, 'closed', pr)
         throw new TowerError(`修复 PR 当前状态为 ${pr.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
       }
+      ensureAutoAllowed()
       await this.recordFixPrState(taskId, 'open', pr)
       if (pr.draft) {
+        ensureAutoAllowed()
+        let readyError = null
         try {
-          await this.github.markReady(task.repo, parsed.number)
-          pr = { ...pr, draft: false }
+          await callGithub(() => this.github.markReady(task.repo, parsed.number, ghOptions))
         } catch (error) {
+          if (error && error.code === 'PRTOWER_AUTO_MERGE_ABORTED') throw error
+          readyError = error
+        }
+        if (readyError) {
+          ensureAutoAllowed()
           // A human may have marked it ready between our read and the command; re-check before failing.
-          const again = await this.github.getPullRequest(task.repo, parsed.number)
-          if (again.draft) throw error
+          const again = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
+          if (again.draft) throw readyError
           pr = again
           if (pr.merged) {
             const mergedAt = await this.recordFixPrMerged(taskId, pr)
             return { merged: true, alreadyMerged: true, mergedAt }
           }
+          await this.recordFixPrState(taskId, 'open', pr)
+        } else {
+          pr = { ...pr, draft: false }
+          await this.recordFixPrState(taskId, 'open', pr)
         }
       }
+      ensureAutoAllowed()
       if (!pr.headSha) throw new TowerError('无法读取修复 PR 的 head 提交，已中止合并', 'PRTOWER_PR_HEAD_MISSING')
-      await this.github.mergePullRequest(task.repo, parsed.number, pr.headSha)
+      await callGithub(() => this.github.mergePullRequest(task.repo, parsed.number, pr.headSha, ghOptions))
       let after = null
       for (let attempt = 0; attempt < 6; attempt += 1) {
-        after = await this.github.getPullRequest(task.repo, parsed.number)
+        ensureAutoAllowed()
+        after = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
         if (after.merged) break
-        await new Promise(resolve => setTimeout(resolve, 500))
+        ensureAutoAllowed()
+        if (attempt < 5) await waitForConfirmation(500)
       }
       if (!after || !after.merged) throw new TowerError('合并命令已执行，但 GitHub 尚未报告 merged，请稍后刷新确认', 'PRTOWER_MERGE_UNCONFIRMED')
       const mergedAt = await this.recordFixPrMerged(taskId, after)
@@ -1378,7 +1589,20 @@ export class PrTowerService {
     const next = validateSettingsPatch(current, patch)
     await this.store.mutate(draft => { draft.settings = next })
     this.syncCliCommands(next)
+    const activatingAutoMerge = next.enabled && next.autoMergeFixPr && (!current.enabled || !current.autoMergeFixPr)
+    if (activatingAutoMerge) {
+      // Re-enabling is an explicit user decision: give terminal failures one fresh evaluation.
+      await this.store.mutate(draft => {
+        for (const task of Object.values(draft.tasks)) {
+          if (task.autoMergeRequestedAt && task.autoMergeTerminal) {
+            task.autoMergeTerminal = false
+            task.autoMergeError = null
+          }
+        }
+      })
+    }
     if (next.enabled) this.requestPollIfActive()
+    if (activatingAutoMerge) this.requestAutoMerge({ retryFailed: true })
     return next
   }
 
@@ -1388,7 +1612,7 @@ export class PrTowerService {
     const tasks = Object.values(state.tasks)
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .slice(0, 100)
-      .map(publicTask)
+      .map(task => ({ ...publicTask(task), fixPrMerging: this.runtime.mergingTasks.has(task.id) }))
     return {
       settings: state.settings,
       watches: state.watches,

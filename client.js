@@ -115,6 +115,10 @@ window.__ModuleLoader__.load({
       'tasks.mergeDone': '修复 PR 已合并',
       'tasks.mergeAlreadyDone': '修复 PR 已在 GitHub 合并，已同步任务状态',
       'tasks.mergedAt': '合并于 {time}',
+      'tasks.autoMergePending': '即将自动合并修复 PR…',
+      'tasks.autoMerging': '正在自动合并修复 PR…',
+      'tasks.autoMergeError': '自动合并失败：{message}；可手动合并，开启自动合并时会在后续轮询中重试。',
+      'tasks.autoMergeTerminalError': '自动合并已中止：{message}；不会自动重试，请手动合并或检查修复 PR。',
       'tasks.summary': '结果摘要',
       'tasks.lastRound': '最近一轮',
       'tasks.error': '错误',
@@ -153,6 +157,8 @@ window.__ModuleLoader__.load({
       'settings.roundTimeoutHint': '一轮运行超过该时间会被取消并标记失败，可手动重试。',
       'settings.autoApprove': '自动同意会话内审批（无人值守）',
       'settings.autoApproveHint': '关闭时可能因权限询问而停在等待状态；开启后会话不会等待人工审批，请配合最小权限预设在可信仓库使用。',
+      'settings.autoMergeFixPr': '自动合并修复 PR（无人值守）',
+      'settings.autoMergeFixPrHint': '开启后，任务完成并报告修复 PR 时会自动把 Draft 标为 Ready 并合并刚检查的 head；仍遵守分支保护与必需检查，失败会在任务卡片提示并按轮询重试。仅对开启后完成的任务生效，历史任务仍需手动合并；建议只在可信仓库使用。',
       'settings.modelSection': '模型与推理强度',
       'settings.followDefault': '跟随 DSH 默认模型',
       'settings.provider': '模型提供方',
@@ -190,7 +196,7 @@ window.__ModuleLoader__.load({
       'settings.skipLabel': '跳过标签（带此标签的 PR 不触发）',
       'settings.ghCommand': 'gh 命令路径',
       'settings.remote': 'Git 远端名',
-      'settings.securityNote': '插件只使用 gh CLI 自身的本地凭据存储；不会把 token 写入状态、配置或会话。修复 PR 默认 Draft 且插件永不自动合并。',
+      'settings.securityNote': '插件只使用 gh CLI 自身的本地凭据存储；不会把 token 写入状态、配置或会话。修复 PR 默认 Draft；默认不自动合并，仅在开启“自动合并修复 PR”或由你点击确认后才会合并。',
       'settings.saved': '设置已保存',
       'settings.saveFailed': '保存设置失败：{message}',
       'settings.reload': '重置为已保存值',
@@ -311,6 +317,10 @@ window.__ModuleLoader__.load({
       'tasks.mergeDone': 'Fix PR merged',
       'tasks.mergeAlreadyDone': 'Fix PR was already merged on GitHub; task state updated',
       'tasks.mergedAt': 'Merged {time}',
+      'tasks.autoMergePending': 'Fix PR will be merged automatically…',
+      'tasks.autoMerging': 'Auto-merging fix PR…',
+      'tasks.autoMergeError': 'Auto-merge failed: {message}. You can merge manually; it retries on later polls while auto-merge is on.',
+      'tasks.autoMergeTerminalError': 'Auto-merge stopped: {message}. It will not retry automatically; merge manually or inspect the fix PR.',
       'tasks.summary': 'Result summary',
       'tasks.lastRound': 'Last round',
       'tasks.error': 'Error',
@@ -349,6 +359,8 @@ window.__ModuleLoader__.load({
       'settings.roundTimeoutHint': 'A round exceeding this is cancelled and marked failed; retry manually.',
       'settings.autoApprove': 'Auto-approve Session prompts (unattended)',
       'settings.autoApproveHint': 'When off, a tool approval prompt can stall a background task. Pair this with the least privilege preset you can use.',
+      'settings.autoMergeFixPr': 'Auto-merge fix PRs (unattended)',
+      'settings.autoMergeFixPrHint': 'When on, a task that finishes DONE with a fix PR automatically marks its Draft ready and merges the inspected head. Branch protections and required checks still apply; failures appear on the task card and retry on later polls. Applies only to tasks completed while enabled; earlier tasks stay manual. Use trusted repositories only.',
       'settings.modelSection': 'Model and reasoning effort',
       'settings.followDefault': 'Follow the DSH default model',
       'settings.provider': 'Provider',
@@ -386,7 +398,7 @@ window.__ModuleLoader__.load({
       'settings.skipLabel': 'Skip label (PRs with this label are ignored)',
       'settings.ghCommand': 'gh command path',
       'settings.remote': 'Git remote name',
-      'settings.securityNote': 'PR Tower uses the gh CLI local credential store only; tokens never enter state, config, or Sessions. Fix PRs are Drafts and PR Tower never auto-merges.',
+      'settings.securityNote': 'PR Tower uses the gh CLI local credential store only; tokens never enter state, config, or Sessions. Fix PRs are Drafts and are not merged automatically unless you enable “Auto-merge fix PRs” or confirm a manual merge.',
       'settings.saved': 'Settings saved',
       'settings.saveFailed': 'Could not save settings: {message}',
       'settings.reload': 'Reset to saved values',
@@ -1075,6 +1087,9 @@ window.__ModuleLoader__.load({
           : task.fixPrState === 'closed' ? t('tasks.fixPrClosed')
             : task.fixPrDraft === true ? t('tasks.fixPrDraft') : t('tasks.fixPr')
         const canMergeFixPr = Boolean(task.fixPrUrl) && task.status === 'done' && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
+        const autoRequested = Boolean(task.autoMergeRequestedAt) && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
+        const autoPending = autoRequested && settings.enabled !== false && settings.autoMergeFixPr === true
+        const fixPrMerging = mergingTaskId === task.id || task.fixPrMerging === true
         return h('div', { key: task.id, className: 'prt-card' },
           h('div', { className: 'prt-taskHead' },
             h('div', { style: { minWidth: 0, flex: '1 1 340px' } },
@@ -1092,7 +1107,7 @@ window.__ModuleLoader__.load({
               h(Pill, { tone: statusTone(task.status), dot: true }, t('status.' + (task.phase === 'preparing' ? 'preparing' : task.status))),
               task.fixPrUrl ? h('a', { className: 'prt-link prt-small', href: task.fixPrUrl, target: '_blank', rel: 'noreferrer noopener' }, fixPrLabel + ' ↗') : null,
               canMergeFixPr
-                ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--primary', disabled: mergingTaskId !== null, onClick: () => mergeFixPr(task) }, mergingTaskId === task.id ? h(Spinner) : null, mergingTaskId === task.id ? t('tasks.merging') : t('tasks.mergeFixPr'))
+                ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--primary', disabled: mergingTaskId !== null || task.fixPrMerging === true, onClick: () => mergeFixPr(task) }, fixPrMerging ? h(Spinner) : null, fixPrMerging ? t('tasks.merging') : t('tasks.mergeFixPr'))
                 : null,
               !isFinished
                 ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--danger', onClick: () => cancelTask(task) }, t('tasks.cancel'))
@@ -1101,6 +1116,11 @@ window.__ModuleLoader__.load({
             sessions.map((id, index) => h('button', {
               key: id, type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost', onClick: () => openSession(id),
             }, (id === task.currentSessionId ? t('tasks.currentSession') : tpl(t, 'tasks.session', { n: index + 1 })) + ' ↗'))) : null,
+          autoRequested && task.autoMergeError
+            ? h('div', { className: 'prt-warnText', role: 'alert', style: { marginTop: '8px' } }, tpl(t, task.autoMergeTerminal ? 'tasks.autoMergeTerminalError' : 'tasks.autoMergeError', { message: task.autoMergeError }))
+            : autoPending
+              ? h('div', { className: 'prt-hint', role: 'status', style: { marginTop: '8px' } }, task.fixPrMerging ? t('tasks.autoMerging') : t('tasks.autoMergePending'))
+              : null,
           task.error ? h('div', { className: 'prt-errText' }, h('strong', null, t('tasks.error') + '：'), task.error) : null,
           task.status === 'blocked' && shownSummary ? h('div', { className: 'prt-warnText' }, shownSummary) : null,
           task.status !== 'blocked' && shownSummary ? h('div', { className: 'prt-summary' }, h('div', { className: 'prt-label', style: { marginBottom: '4px' } }, t('tasks.summary')), shownSummary) : null,
@@ -1213,7 +1233,12 @@ window.__ModuleLoader__.load({
               h('div', { className: 'prt-settingText' },
                 h('div', { className: 'prt-settingTitle' }, t('settings.autoApprove')),
                 h('div', { className: 'prt-hint' }, t('settings.autoApproveHint'))),
-              h(Switch, { checked: draft.autoApprove !== false, onChange: value => patchDraft({ autoApprove: value }), label: t('settings.autoApprove') }))),
+              h(Switch, { checked: draft.autoApprove !== false, onChange: value => patchDraft({ autoApprove: value }), label: t('settings.autoApprove') })),
+            h('div', { className: 'prt-settingRow' },
+              h('div', { className: 'prt-settingText' },
+                h('div', { className: 'prt-settingTitle' }, t('settings.autoMergeFixPr')),
+                h('div', { className: 'prt-hint' }, t('settings.autoMergeFixPrHint'))),
+              h(Switch, { checked: draft.autoMergeFixPr === true, onChange: value => patchDraft({ autoMergeFixPr: value }), label: t('settings.autoMergeFixPr') }))),
 
           h('div', { className: 'prt-sectionTitle' }, t('settings.modelSection')),
           h('div', { className: 'prt-card' },

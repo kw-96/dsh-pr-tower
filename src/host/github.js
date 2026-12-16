@@ -37,6 +37,7 @@ export function classifyGhFailure(text) {
   const value = text.toLowerCase()
   if (value.includes('not logged') || value.includes('authentication') || value.includes('http 401') || value.includes('bad credentials') || value.includes('gh auth login')) return 'GH_AUTH'
   if (value.includes('rate limit') || value.includes('http 429') || value.includes('secondary rate')) return 'GH_RATE_LIMIT'
+  if (value.includes('could not resolve host') || value.includes('enotfound') || value.includes('getaddrinfo')) return 'GH_NETWORK'
   if (value.includes('could not resolve') || value.includes('http 404') || value.includes('not found')) return 'GH_NOT_FOUND'
   if (value.includes('timed out') || value.includes('timeout')) return 'GH_TIMEOUT'
   return 'GH_ERROR'
@@ -45,13 +46,15 @@ export function classifyGhFailure(text) {
 /** Default runner; tests substitute a fake runner with the same shape. */
 function defaultRunner(command, args, options) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, {
+    const execOptions = {
       encoding: 'utf8',
       timeout: options.timeoutMs,
       maxBuffer: 20 * 1024 * 1024,
       windowsHide: true,
       env: scrubbedEnv(),
-    }, (error, stdout, stderr) => {
+    }
+    if (options.signal) execOptions.signal = options.signal
+    execFile(command, args, execOptions, (error, stdout, stderr) => {
       if (error) {
         const wrapped = new Error(stderr || error.message)
         wrapped.code = error.code
@@ -79,13 +82,16 @@ export class GhClient {
   /**
    * Run one gh command and return stdout.
    * @param {string[]} args
-   * @param {{ timeoutMs?: number }} [options]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [options]
    */
   async run(args, options = {}) {
     try {
-      const result = await this.runner(this.command, args, { timeoutMs: options.timeoutMs || this.timeoutMs })
+      const runnerOptions = { timeoutMs: options.timeoutMs || this.timeoutMs }
+      if (options.signal) runnerOptions.signal = options.signal
+      const result = await this.runner(this.command, args, runnerOptions)
       return result.stdout
     } catch (error) {
+      if (options.signal && options.signal.aborted) throw new GhError('gh 命令已取消', 'GH_ABORTED')
       const text = truncate(safeMessage(error, 4000), 4000)
       throw new GhError(text || 'gh command failed', classifyGhFailure(text))
     }
@@ -179,10 +185,11 @@ export class GhClient {
   }
 
   /** Read one PR's authoritative merge metadata. */
-  async getPullRequest(repo, number) {
+  async getPullRequest(repo, number, options = {}) {
     const full = normalizeRepo(repo)
-    const data = await this.runJson(['api', `repos/${full}/pulls/${number}`])
+    const data = await this.runJson(['api', `repos/${full}/pulls/${number}`], options)
     if (!data || typeof data !== 'object') throw new GhError('拉取 PR 详情失败：空响应', 'GH_BAD_JSON')
+    const headRepo = data.head && data.head.repo && typeof data.head.repo.full_name === 'string' ? data.head.repo.full_name : ''
     return {
       number: data.number,
       title: typeof data.title === 'string' ? data.title : '',
@@ -195,6 +202,7 @@ export class GhClient {
       baseSha: data.base && typeof data.base.sha === 'string' ? data.base.sha : null,
       headBranch: data.head && typeof data.head.ref === 'string' ? data.head.ref : '',
       headSha: data.head && typeof data.head.sha === 'string' ? data.head.sha : null,
+      headRepo,
       author: data.user && typeof data.user.login === 'string' ? data.user.login : '',
       labels: Array.isArray(data.labels) ? data.labels.map(label => label && label.name).filter(name => typeof name === 'string') : [],
       changedFiles: Number.isFinite(data.changed_files) ? data.changed_files : null,
@@ -205,20 +213,22 @@ export class GhClient {
   }
 
   /** Mark a Draft pull request ready for review. */
-  async markReady(repo, number) {
+  async markReady(repo, number, options = {}) {
     const full = normalizeRepo(repo)
-    await this.run(['pr', 'ready', String(number), '--repo', full], { timeoutMs: 60000 })
+    const runOptions = { timeoutMs: 60000, ...(options.signal ? { signal: options.signal } : {}) }
+    await this.run(['pr', 'ready', String(number), '--repo', full], runOptions)
   }
 
   /**
    * Merge one pull request with a merge commit, optionally requiring its head commit to match.
    * Branch protections and required checks are respected; GitHub-side refusals surface as GhError.
    */
-  async mergePullRequest(repo, number, matchHeadSha) {
+  async mergePullRequest(repo, number, matchHeadSha, options = {}) {
     const full = normalizeRepo(repo)
     const args = ['pr', 'merge', String(number), '--repo', full, '--merge']
     if (typeof matchHeadSha === 'string' && matchHeadSha.length > 0) args.push('--match-head-commit', matchHeadSha)
-    await this.run(args, { timeoutMs: 90000 })
+    const runOptions = { timeoutMs: 90000, ...(options.signal ? { signal: options.signal } : {}) }
+    await this.run(args, runOptions)
   }
 }
 

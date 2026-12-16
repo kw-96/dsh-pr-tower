@@ -12,6 +12,7 @@ test('default settings include the 50-round handoff contract and safe loop guard
   assert.equal(DEFAULT_SETTINGS.maxHandoffs, 2)
   assert.equal(DEFAULT_SETTINGS.mode, 'review-fix')
   assert.equal(DEFAULT_SETTINGS.reviewPermissionPreset, 'read-only')
+  assert.equal(DEFAULT_SETTINGS.autoMergeFixPr, false)
   assert.equal(DEFAULT_SETTINGS.fixBranchPrefix, 'pr-tower/fix-')
   assert.equal(DEFAULT_SETTINGS.skipLabel, 'pr-tower:skip')
   assert.ok(DEFAULT_SETTINGS.pollIntervalSeconds >= 10)
@@ -22,18 +23,21 @@ test('validateSettingsPatch accepts valid patches and rejects invalid values', (
   const next = validateSettingsPatch(base, {
     mode: 'review', maxRounds: 80, maxHandoffs: 0, pollIntervalSeconds: 30,
     provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high',
-    enabled: false, autoApprove: false,
+    enabled: false, autoApprove: false, autoMergeFixPr: true,
   })
   assert.equal(next.mode, 'review')
   assert.equal(next.maxRounds, 80)
   assert.equal(next.maxHandoffs, 0)
   assert.equal(next.reasoningEffort, 'high')
   assert.equal(next.enabled, false)
+  assert.equal(next.autoApprove, false)
+  assert.equal(next.autoMergeFixPr, true)
   for (const patch of [
     { mode: 'bad' }, { maxRounds: 0 }, { maxRounds: 201 }, { maxHandoffs: -1 }, { pollIntervalSeconds: 5 },
     { maxConcurrentTasks: 9 }, { provider: 'p' }, { reasoningEffort: 'high' }, { unknownKey: true },
     { fixBranchPrefix: '../evil' }, { ghCommand: '  ' }, { maxRounds: 1.5 },
     { reviewPermissionPreset: 'danger-full-access' }, { reviewPermissionPreset: 'workspace-write' },
+    { autoMergeFixPr: 'true' }, { autoMergeFixPr: 1 },
   ]) {
     assert.throws(() => validateSettingsPatch(base, patch), /PRTOWER|必须|未知|不能为空|只能|未指定|强制/, JSON.stringify(patch))
   }
@@ -46,17 +50,35 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   assert.deepEqual(fallback.tasks, {})
   const raw = createDefaultState()
   raw.settings.maxRounds = 12
+  raw.settings.autoMergeFixPr = true
   raw.watches.push({ id: 'w1', repo: 'kw-96/demo', since: '2026-01-01T00:00:00Z', workspacePath: '/tmp/demo' }, { id: 'bad', repo: 'not-a-repo' })
   raw.tasks.one = { status: 'running', sessionIds: ['s1'], roundsUsed: 3, handoffCount: 1 }
   raw.tasks.two = { status: 'weird' }
   const state = normalizeState(raw)
   assert.equal(state.settings.maxRounds, 12)
+  assert.equal(state.settings.autoMergeFixPr, true)
   assert.equal(state.watches.length, 1)
   assert.equal(state.watches[0].enabled, true)
   assert.equal(state.tasks.one.roundsUsed, 3)
   assert.equal(state.tasks.one.handoffCount, 1)
   assert.equal(state.tasks.two.status, 'error')
   assert.equal(state.tasks.two.pendingKind, 'initial')
+  const legacy = createDefaultState()
+  delete legacy.settings.autoMergeFixPr
+  assert.equal(normalizeState(legacy).settings.autoMergeFixPr, false)
+})
+
+test('normalizeState ignores unknown settings keys from newer versions and keeps the remaining settings', () => {
+  const raw = createDefaultState()
+  raw.settings.autoApprove = false
+  raw.settings.permissionPreset = 'workspace-write'
+  raw.settings.autoMergeFixPr = true
+  raw.settings.futureSettingFromNewerVersion = 'kept-out'
+  const state = normalizeState(raw)
+  assert.equal(state.settings.autoApprove, false)
+  assert.equal(state.settings.permissionPreset, 'workspace-write')
+  assert.equal(state.settings.autoMergeFixPr, true)
+  assert.equal('futureSettingFromNewerVersion' in state.settings, false)
 })
 
 test('StateStore serializes mutations, writes atomically, and recovers a corrupt JSON file', async () => {

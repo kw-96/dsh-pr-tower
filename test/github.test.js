@@ -19,6 +19,7 @@ test('classifyGhFailure maps common gh diagnostics to stable codes', () => {
   assert.equal(classifyGhFailure('API rate limit exceeded'), 'GH_RATE_LIMIT')
   assert.equal(classifyGhFailure('HTTP 429'), 'GH_RATE_LIMIT')
   assert.equal(classifyGhFailure('Could not resolve to a Repository'), 'GH_NOT_FOUND')
+  assert.equal(classifyGhFailure('Could not resolve host: api.github.com'), 'GH_NETWORK')
   assert.equal(classifyGhFailure('timed out waiting'), 'GH_TIMEOUT')
   assert.equal(classifyGhFailure('something else'), 'GH_ERROR')
 })
@@ -42,7 +43,7 @@ test('GhClient calls gh with scrubbed env and parses repo list/search/PR detail'
     if (args[0] === 'api' && args[1] === 'repos/kw-96/demo/pulls/2') {
       return { stdout: JSON.stringify({
         number: 2, title: 'merged', html_url: 'https://github.com/kw-96/demo/pull/2', merged: true, merged_at: '2026-12-15T12:02:00Z',
-        merge_commit_sha: 'a'.repeat(40), base: { ref: 'main', sha: 'b'.repeat(40) }, head: { ref: 'feat/x', sha: 'c'.repeat(40) },
+        merge_commit_sha: 'a'.repeat(40), base: { ref: 'main', sha: 'b'.repeat(40) }, head: { ref: 'feat/x', sha: 'c'.repeat(40), repo: { full_name: 'kw-96/demo' } },
         user: { login: 'alice' }, labels: [{ name: 'enhancement' }], changed_files: 3, additions: 10, deletions: 2, draft: false,
       }) }
     }
@@ -63,6 +64,7 @@ test('GhClient calls gh with scrubbed env and parses repo list/search/PR detail'
   assert.equal(pr.merged, true)
   assert.equal(pr.mergeCommitSha, 'a'.repeat(40))
   assert.equal(pr.baseBranch, 'main')
+  assert.equal(pr.headRepo, 'kw-96/demo')
   assert.equal(pr.author, 'alice')
   assert.deepEqual(pr.labels, ['enhancement'])
   assert.ok(calls.some(call => call.args.includes('q=repo:kw-96/demo is:pr is:merged merged:>=2026-12-14')))
@@ -104,11 +106,32 @@ test('GhClient marks a Draft ready and merges with the inspected head commit pin
   await assert.rejects(gh.mergePullRequest('bad', 1), /owner\/name/)
 })
 
+test('GhClient forwards AbortSignal to the runner and reports GH_ABORTED after cancellation', async () => {
+  const controller = new AbortController()
+  let seenSignal = null
+  const gh = new GhClient({
+    runner: async (command, args, options) => {
+      seenSignal = options.signal
+      return { stdout: '' }
+    },
+  })
+  await gh.markReady('kw-96/demo', 31, { signal: controller.signal })
+  assert.equal(seenSignal, controller.signal)
+  const aborted = new AbortController()
+  aborted.abort()
+  const failing = new GhClient({ runner: async () => { throw new Error('aborted') } })
+  await assert.rejects(
+    failing.getPullRequest('kw-96/demo', 31, { signal: aborted.signal }),
+    error => error instanceof GhError && error.code === 'GH_ABORTED',
+  )
+})
+
 test('getPullRequest includes lifecycle state and parsePullRequestUrl extracts repo and number', async () => {
-  const gh = new GhClient({ runner: async (command, args) => ({ stdout: JSON.stringify({ number: 7, title: 'x', html_url: 'https://github.com/kw-96/demo/pull/7', state: 'closed', merged: false, merged_at: null, merge_commit_sha: null, base: { ref: 'main', sha: 'b' }, head: { ref: 'pr-tower/fix-7', sha: 'c' }, user: { login: 'bot' }, labels: [], draft: false }) }) })
+  const gh = new GhClient({ runner: async (command, args) => ({ stdout: JSON.stringify({ number: 7, title: 'x', html_url: 'https://github.com/kw-96/demo/pull/7', state: 'closed', merged: false, merged_at: null, merge_commit_sha: null, base: { ref: 'main', sha: 'b' }, head: { ref: 'pr-tower/fix-7', sha: 'c', repo: { full_name: 'forker/demo' } }, user: { login: 'bot' }, labels: [], draft: false }) }) })
   const pr = await gh.getPullRequest('kw-96/demo', 7)
   assert.equal(pr.state, 'closed')
   assert.equal(pr.merged, false)
+  assert.equal(pr.headRepo, 'forker/demo')
   assert.deepEqual(parsePullRequestUrl('https://github.com/kw-96/demo/pull/31'), { repo: 'kw-96/demo', number: 31 })
   assert.deepEqual(parsePullRequestUrl('https://ghe.example.com/org/repo/pull/12/files'), { repo: 'org/repo', number: 12 })
   assert.equal(parsePullRequestUrl('https://github.com/kw-96/demo/issues/31'), null)
