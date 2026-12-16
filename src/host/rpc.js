@@ -46,6 +46,7 @@ export function registerPrTowerRpc(ctx, service) {
     pollNow: async () => service.pollAll(),
     cancelTask: async (payload) => service.cancelTask(payload.id),
     retryTask: async (payload) => service.retryTask(payload.id),
+    mergeFixPr: async (payload) => service.mergeFixPr(payload.id),
   }
 
   const disposers = []

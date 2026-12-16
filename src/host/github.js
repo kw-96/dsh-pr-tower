@@ -187,6 +187,7 @@ export class GhClient {
       number: data.number,
       title: typeof data.title === 'string' ? data.title : '',
       url: typeof data.html_url === 'string' ? data.html_url : `https://github.com/${full}/pull/${number}`,
+      state: typeof data.state === 'string' ? data.state : (data.merged === true ? 'merged' : 'open'),
       merged: data.merged === true,
       mergedAt: typeof data.merged_at === 'string' ? data.merged_at : null,
       mergeCommitSha: typeof data.merge_commit_sha === 'string' ? data.merge_commit_sha : null,
@@ -201,6 +202,23 @@ export class GhClient {
       deletions: Number.isFinite(data.deletions) ? data.deletions : null,
       draft: data.draft === true,
     }
+  }
+
+  /** Mark a Draft pull request ready for review. */
+  async markReady(repo, number) {
+    const full = normalizeRepo(repo)
+    await this.run(['pr', 'ready', String(number), '--repo', full], { timeoutMs: 60000 })
+  }
+
+  /**
+   * Merge one pull request with a merge commit, optionally requiring its head commit to match.
+   * Branch protections and required checks are respected; GitHub-side refusals surface as GhError.
+   */
+  async mergePullRequest(repo, number, matchHeadSha) {
+    const full = normalizeRepo(repo)
+    const args = ['pr', 'merge', String(number), '--repo', full, '--merge']
+    if (typeof matchHeadSha === 'string' && matchHeadSha.length > 0) args.push('--match-head-commit', matchHeadSha)
+    await this.run(args, { timeoutMs: 90000 })
   }
 }
 

@@ -69,6 +69,27 @@ export function repoSlug(value) {
   return normalizeRepo(value).replace('/', '--').replace(/[^A-Za-z0-9_.-]/g, '_')
 }
 
+/**
+ * Parse the repository and number out of a canonical GitHub pull request URL.
+ * @param {unknown} value
+ * @returns {{ repo: string, number: number } | null}
+ */
+export function parsePullRequestUrl(value) {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  let url
+  try {
+    url = new URL(value.trim())
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/|$)/.exec(url.pathname)
+  if (!match) return null
+  const number = Number(match[3])
+  if (!Number.isSafeInteger(number) || number <= 0) return null
+  return { repo: `${match[1]}/${match[2]}`, number }
+}
+
 /** @param {number} ms */
 export function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
