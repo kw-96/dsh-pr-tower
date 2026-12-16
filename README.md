@@ -42,11 +42,11 @@
   name: 'dsh-pr-tower'
 ```
 
-### 方式二：从 GitHub 安装
+### 方式二：从 DSH 插件市场或 GitHub 安装
 
-仓库地址：`https://github.com/kw-96/dsh-pr-tower`
-
-在目标的 DSH profile（例如 `web` 或 `desktop`）中把它加入依赖并把 `dsh-pr-tower` 加入 `dsh.profile.bundles`，或者按方式一把工作目录交给 Plugin Manager 安装。
+- **DSH 插件市场（dshmarket）**：安装 `dshmarket` 后，在市场的“发现”中搜索 **PR 防护塔** 或 `dsh-pr-tower`，按卡片提示安装。
+- **预构建包**：从 [GitHub Release v0.1.5](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.1.5/dsh-pr-tower-0.1.5.tgz) 下载 `dsh-pr-tower-0.1.5.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
+- **GitHub 源码**：仓库地址为 `https://github.com/kw-96/dsh-pr-tower`，可用 `dsh plugin --profile <profile> add github:kw-96/dsh-pr-tower` 安装（本插件零 npm 依赖、无需构建）。
 
 > **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
 
