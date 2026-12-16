@@ -4,9 +4,7 @@
 
 **PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的隔离 Git worktree 中自动创建一个 DSH 会话，由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；单个会话达到 50 轮仍未完成时，自动新建会话并携带交接摘要继续。
 
-> 当前版本：**0.1.7**（仓库源版本，尚未发布到 npm 与 GitHub Release），面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
->
-> 已发布版本为 **0.1.6**；下方“方式二”的 npm 包与预构建包地址仍指向 0.1.6，0.1.7 请通过本地目录或 GitHub 源码方式安装，发布后再更新对应命令与链接。
+> 当前版本：**0.1.7**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
 
 ![PR Tower icon](icon.svg)
 
@@ -48,8 +46,8 @@
 ### 方式二：从 DSH 插件市场或 GitHub 安装
 
 - **DSH 插件市场（dshmarket）**：安装 `dshmarket` 后，在市场的“发现”中搜索 **PR 防护塔** 或 `dsh-pr-tower`，按卡片提示安装。
-- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.1.6`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.1.6`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
-- **预构建包**：从 [GitHub Release v0.1.6](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.1.6/dsh-pr-tower-0.1.6.tgz) 下载 `dsh-pr-tower-0.1.6.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
+- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.1.7`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.1.7`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
+- **预构建包**：从 [GitHub Release v0.1.7](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.1.7/dsh-pr-tower-0.1.7.tgz) 下载 `dsh-pr-tower-0.1.7.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
 - **GitHub 源码**：仓库地址为 `https://github.com/kw-96/dsh-pr-tower`，可用 `dsh plugin --profile <profile> add github:kw-96/dsh-pr-tower` 安装（本插件零 npm 依赖、无需构建）。
 
 > **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
