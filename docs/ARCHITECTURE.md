@@ -45,9 +45,11 @@
 
 ## Host RPC
 
-`registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error } }`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
+`registerPrTowerRpc` 在 DSH 连接鉴权后的 exact fetch route 上注册：`state`、`refreshRepos`、`catalog`、`workspaces`、`saveSettings`、`addWatch`、`updateWatch`、`removeWatch`、`pollNow`、`cancelTask`、`retryTask`、`mergeFixPr`。每个响应是 `{ type: 'server-response', rpcId, result: { ok: true, value } | { ok: false, error } }`。Client 通过 `connection.rpc.call('/api', 'prtower/<action>', payload)` 调用；所有 UI 数据只来自这些接口。
 
-### Client 交互约定（0.1.2）
+`mergeFixPr` 只接受状态为 `done` 且有 `fixPrUrl` 的任务，并校验 URL 仓库与任务仓库一致、`runtime.mergingTasks` 防并发；通过 `gh api` 读取修复 PR 当前状态（已合并则只补记状态；closed 等非 open 状态拒绝），Draft 时调用 `gh pr ready`，再以刚读取的 `headSha` 作为 `--match-head-commit` 调用 `gh pr merge --merge`（不删分支、不绕过保护），轮询确认 `merged=true` 后把 `fixPrMergedAt` 与 `fixPrMergeCommitSha` 持久化到任务。
+
+### Client 交互约定（0.1.3）
 
 - 任务页签先按状态分组（active = queued/running；attention = blocked/error；done；cancelled），提供分组计数筛选与多关键词 AND 搜索；筛选结果为空时显示清除筛选入口。
 - 时间戳统一由 `relativeTime()` 渲染为相对时间，并通过 `title` 提供完整本地时间；路径由 `shortPath()` 省略为最后两级并在 `title` 保留原路径。
@@ -61,8 +63,9 @@
 
 - **凭证**：`GhClient` 调用 `gh` 时使用清理后的环境（去除 `DSH_*` 及名字含 `KEY/PASSWORD/SECRET/TOKEN` 的变量），凭据只来自 `gh` 自己的配置/keyring。
 - **只读模式**：`mode === 'review'` 的任务在创建/恢复会话时强制使用 `read-only` 预设（设置校验拒绝任何其他 `reviewPermissionPreset` 值，UI 不再提供可放宽的选择），提示同时禁止文件/Git/GitHub 写操作；使用 detached HEAD worktree，不创建分支；模式在任务创建时固定，不能在 prompt 中改变。
-- **修复边界**：提示禁止推送目标分支、force push、合并 PR、开启自动合并；分支名由插件预创建（`fixBranchPrefix`），修复 PR 必须 Draft。没有调用 `ctx.forge.merge` 或 `gh pr merge` 的路径。
+- **修复边界**：提示禁止 Agent 推送目标分支、force push、合并 PR、开启自动合并；分支名由插件预创建（`fixBranchPrefix`），修复 PR 必须 Draft。自动流程从不合并 PR，唯一合并路径是用户点击按钮触发 `mergeFixPr`（见下）。
 - **防自循环**：分支前缀、标题前缀、跳过标签、已知修复 PR URL 四重过滤。
+- **人工触发的修复 PR 合并**：仅 `mergeFixPr` RPC 会调用 `gh pr ready` / `gh pr merge --merge --match-head-commit`，前提是用户在任务卡片点击“合并修复 PR”并在居中确认框确认；目标只能是该任务的 `fixPrUrl` 所在仓库的 PR，Draft 先 Ready，尊重 GitHub 分支保护与必需检查，失败原因通过横幅展示。
 - **监控前置校验**：`addWatch` 先校验重复仓库与目录确实为 Git 仓库，通过后才调用 `workspaceRegistry.create`，失败不产生孤儿 DSH 工作区。
 - **轮询调度**：`pollAll()` 自身维护 `lastPollAttempt`；`addWatch`、重新启用监控、保存设置统一走 `requestPollIfActive()`（仅在总开关和至少一个监控启用时触发），避免定时器与手动/配置操作造成紧邻的重复 GitHub 请求。
 - **模型可见内容**：交接摘要、轮次提示、PR 元数据全部写入会话 user 消息（落在 Session log 中）；插件自有状态仅是调度缓存。Agent 的最终状态是显式协议行，缺失按继续处理并在下一轮提醒。

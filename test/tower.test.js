@@ -607,3 +607,111 @@ test('addWatch rejects duplicates and non-Git directories before creating any DS
     await env.cleanup()
   }
 })
+
+test('mergeFixPr marks a Draft fix PR ready, merges the inspected head commit, and records merged state', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 30, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 31, title: '[PR Tower] fix demo', headBranch: 'pr-tower/fix-30-aaaaaaa', merged: false,
+      mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '已修复并创建 PR。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 修复完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/31')
+    await service.reconcileAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.status, 'done')
+    assert.equal(task.fixPrUrl, 'https://github.com/kw-96/demo/pull/31')
+    assert.equal(task.fixPrMergedAt, null)
+
+    const callsBefore = env.gh.calls.length
+    const result = await service.mergeFixPr(task.id)
+    assert.deepEqual(result, { merged: true, alreadyMerged: false, mergedAt: '2026-12-15T12:30:00.000Z' })
+    const mergeCalls = env.gh.calls.slice(callsBefore).map(([name, repo, number, sha]) => ({ name, repo, number, sha }))
+    assert.ok(mergeCalls.some(call => call.name === 'ready' && call.repo === 'kw-96/demo' && call.number === 31))
+    assert.ok(mergeCalls.some(call => call.name === 'merge' && call.repo === 'kw-96/demo' && call.number === 31 && call.sha === 'd'.repeat(40)))
+    assert.ok(mergeCalls.findIndex(call => call.name === 'ready') < mergeCalls.findIndex(call => call.name === 'merge'))
+    const pr = env.gh.prs.get('kw-96/demo#31')
+    assert.equal(pr.merged, true)
+    assert.equal(pr.draft, false)
+    const completed = service.store.snapshot().tasks[task.id]
+    assert.equal(completed.status, 'done')
+    assert.equal(completed.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(completed.fixPrMergeCommitSha, 'e'.repeat(40))
+    assert.equal(service.getSnapshot().tasks.find(item => item.id === task.id).fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+
+    const callsAfterMerge = env.gh.calls.length
+    const again = await service.mergeFixPr(task.id)
+    assert.equal(again.merged, true)
+    assert.equal(again.alreadyMerged, true)
+    assert.equal(env.gh.calls.length, callsAfterMerge, 'already merged task does not call gh again')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('mergeFixPr validates task state and fix PR state, skips ready for a non-draft PR, and accepts externally merged PRs', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 32, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 33, title: '[PR Tower] fix 32', headBranch: 'pr-tower/fix-32-bbbbbbb', merged: false,
+      mergedAt: null, mergeCommitSha: null, headSha: 'e'.repeat(40), draft: false, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/33')
+    await service.reconcileAll()
+    task = service.store.snapshot().tasks[task.id]
+
+    // A non-Draft open PR merges without calling gh pr ready.
+    const before = env.gh.calls.length
+    const merged = await service.mergeFixPr(task.id)
+    assert.equal(merged.merged, true)
+    const calls = env.gh.calls.slice(before).map(([name]) => name)
+    assert.equal(calls.includes('ready'), false)
+    assert.ok(calls.includes('merge'))
+
+    // A closed fix PR is refused without trying to merge.
+    await service.store.mutate(draft => {
+      draft.tasks[task.id].fixPrUrl = 'https://github.com/kw-96/demo/pull/34'
+      draft.tasks[task.id].fixPrMergedAt = null
+    })
+    env.gh.setPull('kw-96/demo', {
+      number: 34, title: '[PR Tower] closed', headBranch: 'pr-tower/fix-32-closed', merged: false, mergedAt: null,
+      mergeCommitSha: null, headSha: 'f'.repeat(40), draft: true, state: 'closed',
+    })
+    const callsBeforeClosed = env.gh.calls.length
+    await assert.rejects(service.mergeFixPr(task.id), /closed|无法合并/)
+    assert.ok(env.gh.calls.slice(callsBeforeClosed).every(([name]) => name !== 'merge' && name !== 'ready'))
+
+    // A PR URL outside the watched repository is rejected before any gh call.
+    await service.store.mutate(draft => { draft.tasks[task.id].fixPrUrl = 'https://github.com/other/repo/pull/1' })
+    await assert.rejects(service.mergeFixPr(task.id), /不属于当前任务/)
+    // No fix PR / wrong task status.
+    await service.store.mutate(draft => { draft.tasks[task.id].fixPrUrl = null })
+    await assert.rejects(service.mergeFixPr(task.id), /没有修复 PR/)
+    await service.store.mutate(draft => { draft.tasks[task.id].fixPrUrl = 'https://github.com/kw-96/demo/pull/33'; draft.tasks[task.id].status = 'running' })
+    await assert.rejects(service.mergeFixPr(task.id), /只有已完成的修复任务/)
+
+    // If the PR was already merged externally, the task records it without another merge call.
+    env.gh.setPull('kw-96/demo', {
+      number: 35, title: '[PR Tower] already merged', headBranch: 'pr-tower/fix-32-merged', merged: true,
+      mergedAt: '2026-12-15T12:40:00.000Z', mergeCommitSha: '1'.repeat(40), headSha: '2'.repeat(40), draft: false, state: 'closed',
+    })
+    await service.store.mutate(draft => { draft.tasks[task.id].fixPrUrl = 'https://github.com/kw-96/demo/pull/35'; draft.tasks[task.id].status = 'done'; draft.tasks[task.id].fixPrMergedAt = null })
+    const callsBeforeExternal = env.gh.calls.length
+    const external = await service.mergeFixPr(task.id)
+    assert.equal(external.merged, true)
+    assert.equal(external.alreadyMerged, true)
+    assert.ok(env.gh.calls.slice(callsBeforeExternal).every(([name]) => name !== 'merge' && name !== 'ready'))
+    assert.equal(service.store.snapshot().tasks[task.id].fixPrMergedAt, '2026-12-15T12:40:00.000Z')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})

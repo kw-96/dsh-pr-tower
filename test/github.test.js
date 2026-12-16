@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   GhClient, GhError, classifyGhFailure, scrubbedEnv, sinceDateForSearch,
 } from '../src/host/github.js'
+import { parsePullRequestUrl } from '../src/host/util.js'
 
 test('scrubbedEnv removes DSH and secret-like variables but keeps ordinary configuration', () => {
   const env = scrubbedEnv({
@@ -90,4 +91,27 @@ test('GhClient surfaces classified failures and invalid JSON', async () => {
 test('sinceDateForSearch looks back two days and rejects invalid dates', () => {
   assert.equal(sinceDateForSearch('2026-12-15T12:00:00.000Z'), '2026-12-13')
   assert.throws(() => sinceDateForSearch('not-a-date'), /无效的起始时间/)
+})
+
+test('GhClient marks a Draft ready and merges with the inspected head commit pinned', async () => {
+  const calls = []
+  const gh = new GhClient({ command: 'gh', runner: async (command, args, options) => { calls.push({ args, options }); return { stdout: '' } } })
+  await gh.markReady('kw-96/demo', 31)
+  await gh.mergePullRequest('kw-96/demo', 31, 'a'.repeat(40))
+  assert.deepEqual(calls[0].args, ['pr', 'ready', '31', '--repo', 'kw-96/demo'])
+  assert.deepEqual(calls[1].args, ['pr', 'merge', '31', '--repo', 'kw-96/demo', '--merge', '--match-head-commit', 'a'.repeat(40)])
+  assert.equal(calls[1].options.timeoutMs, 90000)
+  await assert.rejects(gh.mergePullRequest('bad', 1), /owner\/name/)
+})
+
+test('getPullRequest includes lifecycle state and parsePullRequestUrl extracts repo and number', async () => {
+  const gh = new GhClient({ runner: async (command, args) => ({ stdout: JSON.stringify({ number: 7, title: 'x', html_url: 'https://github.com/kw-96/demo/pull/7', state: 'closed', merged: false, merged_at: null, merge_commit_sha: null, base: { ref: 'main', sha: 'b' }, head: { ref: 'pr-tower/fix-7', sha: 'c' }, user: { login: 'bot' }, labels: [], draft: false }) }) })
+  const pr = await gh.getPullRequest('kw-96/demo', 7)
+  assert.equal(pr.state, 'closed')
+  assert.equal(pr.merged, false)
+  assert.deepEqual(parsePullRequestUrl('https://github.com/kw-96/demo/pull/31'), { repo: 'kw-96/demo', number: 31 })
+  assert.deepEqual(parsePullRequestUrl('https://ghe.example.com/org/repo/pull/12/files'), { repo: 'org/repo', number: 12 })
+  assert.equal(parsePullRequestUrl('https://github.com/kw-96/demo/issues/31'), null)
+  assert.equal(parsePullRequestUrl('javascript:alert(1)'), null)
+  assert.equal(parsePullRequestUrl(null), null)
 })

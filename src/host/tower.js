@@ -10,7 +10,7 @@ import { parseAssistantStatus } from './prompt.js'
 import { buildInitialPrompt, buildContinuationPrompt, buildSuccessorPrompt } from './prompt.js'
 import { StateStore, validateSettingsPatch } from './store.js'
 import {
-  TowerError, clone, errorMessage, newId, normalizeRepo, nowIso, repoSlug, safeMessage, truncate,
+  TowerError, clone, errorMessage, newId, normalizeRepo, nowIso, parsePullRequestUrl, repoSlug, safeMessage, truncate,
 } from './util.js'
 
 const FINISHED = new Set(['done', 'blocked', 'error', 'cancelled'])
@@ -74,6 +74,8 @@ function publicTask(task) {
     worktreePath: task.worktreePath,
     fixBranch: task.fixBranch,
     fixPrUrl: task.fixPrUrl || null,
+    fixPrMergedAt: task.fixPrMergedAt || null,
+    fixPrMergeCommitSha: task.fixPrMergeCommitSha || null,
     sessionIds: task.sessionIds || [],
     currentSessionId: task.currentSessionId || null,
     previousSessionIds: task.previousSessionIds || [],
@@ -128,6 +130,7 @@ export class PrTowerService {
       activeStarts: new Set(),
       processedIdle: new Map(),
       handles: new Map(),
+      mergingTasks: new Set(),
     }
     this.ready = null
   }
@@ -434,6 +437,8 @@ export class PrTowerService {
         error: null,
         handoff: null,
         fixPrUrl: null,
+        fixPrMergedAt: null,
+        fixPrMergeCommitSha: null,
         createdAt,
         updatedAt: createdAt,
         startedAt: null,
@@ -1026,6 +1031,78 @@ export class PrTowerService {
     if (oldSessionId) await this.disposeAgent(oldSessionId)
     this.runtime.processedIdle.delete(taskId)
     return { retried: true }
+  }
+
+  /** Persist the merged state reported by GitHub on the task. */
+  async recordFixPrMerged(taskId, pr) {
+    const at = pr.mergedAt || nowIso(this.now())
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current) return
+      current.fixPrMergedAt = at
+      current.fixPrMergeCommitSha = pr.mergeCommitSha || current.fixPrMergeCommitSha || null
+      current.updatedAt = at
+    })
+    return at
+  }
+
+  /**
+   * User-triggered merge of a completed task's fix PR. A Draft PR is marked ready first;
+   * the merge is pinned to the head commit that was inspected and respects GitHub branch protections.
+   */
+  async mergeFixPr(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task) throw new TowerError(`任务 ${taskId} 不存在`, 'PRTOWER_TASK_MISSING')
+    if (task.fixPrMergedAt) return { merged: true, alreadyMerged: true, mergedAt: task.fixPrMergedAt }
+    if (!task.fixPrUrl) throw new TowerError('该任务没有修复 PR', 'PRTOWER_NO_FIX_PR')
+    if (task.status !== 'done') throw new TowerError('只有已完成的修复任务可以合并修复 PR', 'PRTOWER_NOT_MERGEABLE')
+    const parsed = parsePullRequestUrl(task.fixPrUrl)
+    if (!parsed || parsed.repo.toLowerCase() !== task.repo.toLowerCase()) {
+      throw new TowerError('修复 PR 链接不属于当前任务的仓库，已拒绝合并', 'PRTOWER_FIX_PR_MISMATCH')
+    }
+    if (this.runtime.mergingTasks.has(taskId)) throw new TowerError('正在合并该修复 PR，请稍候', 'PRTOWER_MERGE_IN_PROGRESS')
+    this.runtime.mergingTasks.add(taskId)
+    try {
+      this.syncCliCommands(state.settings)
+      let pr = await this.github.getPullRequest(task.repo, parsed.number)
+      if (pr.merged) {
+        const mergedAt = await this.recordFixPrMerged(taskId, pr)
+        return { merged: true, alreadyMerged: true, mergedAt }
+      }
+      if (pr.state !== undefined && pr.state !== 'open') {
+        throw new TowerError(`修复 PR 当前状态为 ${pr.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
+      }
+      if (pr.draft) {
+        try {
+          await this.github.markReady(task.repo, parsed.number)
+          pr = { ...pr, draft: false }
+        } catch (error) {
+          // A human may have marked it ready between our read and the command; re-check before failing.
+          const again = await this.github.getPullRequest(task.repo, parsed.number)
+          if (again.draft) throw error
+          pr = again
+          if (pr.merged) {
+            const mergedAt = await this.recordFixPrMerged(taskId, pr)
+            return { merged: true, alreadyMerged: true, mergedAt }
+          }
+        }
+      }
+      if (!pr.headSha) throw new TowerError('无法读取修复 PR 的 head 提交，已中止合并', 'PRTOWER_PR_HEAD_MISSING')
+      await this.github.mergePullRequest(task.repo, parsed.number, pr.headSha)
+      let after = null
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        after = await this.github.getPullRequest(task.repo, parsed.number)
+        if (after.merged) break
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+      if (!after || !after.merged) throw new TowerError('合并命令已执行，但 GitHub 尚未报告 merged，请稍后刷新确认', 'PRTOWER_MERGE_UNCONFIRMED')
+      const mergedAt = await this.recordFixPrMerged(taskId, after)
+      this.info(`merged fix PR for task ${taskId}: ${task.fixPrUrl}`)
+      return { merged: true, alreadyMerged: false, mergedAt }
+    } finally {
+      this.runtime.mergingTasks.delete(taskId)
+    }
   }
 
   /** Add a repository watch bound to an existing DSH workspace or absolute directory. */

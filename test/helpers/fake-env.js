@@ -147,7 +147,10 @@ class FakeGh {
   }
 
   setPull(repo, pr) {
-    this.prs.set(`${repo}#${pr.number}`, { repo, author: 'tester', labels: [], headBranch: 'feature/x', baseBranch: 'main', baseSha: 'b'.repeat(40), headSha: 'c'.repeat(40), mergeCommitSha: 'a'.repeat(40), merged: true, ...pr })
+    const entry = { repo, author: 'tester', labels: [], headBranch: 'feature/x', baseBranch: 'main', baseSha: 'b'.repeat(40), headSha: 'c'.repeat(40), mergeCommitSha: 'a'.repeat(40), merged: true, ...pr }
+    if (entry.state === undefined) entry.state = entry.merged ? 'merged' : 'open'
+    if (entry.draft === undefined) entry.draft = false
+    this.prs.set(`${repo}#${pr.number}`, entry)
   }
 
   async version() { return this.auth.version || 'gh test' }
@@ -164,7 +167,30 @@ class FakeGh {
     if (this.failGet) throw this.failGet
     const pr = this.prs.get(`${repo}#${number}`)
     if (!pr) throw new Error(`missing PR ${repo}#${number}`)
-    return { ...pr, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
+    return { ...pr, state: pr.state || (pr.merged ? 'merged' : 'open'), draft: pr.draft === true, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
+  }
+  async markReady(repo, number) {
+    this.calls.push(['ready', repo, number])
+    const pr = this.prs.get(`${repo}#${number}`)
+    if (!pr) throw new Error(`missing PR ${repo}#${number}`)
+    if (!pr.draft) throw new Error('Pull request is already ready for review')
+    pr.draft = false
+    return ''
+  }
+  async mergePullRequest(repo, number, matchHeadSha) {
+    this.calls.push(['merge', repo, number, matchHeadSha])
+    const pr = this.prs.get(`${repo}#${number}`)
+    if (!pr) throw new Error(`missing PR ${repo}#${number}`)
+    if (pr.merged) throw new Error('Pull request is already merged')
+    if (pr.state && pr.state !== 'open') throw new Error(`Pull request is ${pr.state}`)
+    if (pr.draft) throw new Error('Pull Request is still a draft')
+    if (matchHeadSha && pr.headSha !== matchHeadSha) throw new Error('Head commit did not match')
+    pr.merged = true
+    pr.state = 'merged'
+    pr.draft = false
+    pr.mergedAt = '2026-12-15T12:30:00.000Z'
+    pr.mergeCommitSha = 'e'.repeat(40)
+    return ''
   }
 }
 

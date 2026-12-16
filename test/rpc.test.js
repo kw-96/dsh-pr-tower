@@ -36,6 +36,7 @@ function fakeService(overrides = {}) {
     pollAll: async () => ({ watches: 0, newTasks: 0 }),
     cancelTask: async id => ({ cancelled: Boolean(id) }),
     retryTask: async id => ({ retried: Boolean(id) }),
+    mergeFixPr: async id => ({ merged: Boolean(id) }),
     ...overrides,
   }
 }
@@ -56,7 +57,7 @@ test('registers every /api/prtower route behind the connection fetch service', (
   assert.equal(registered, true)
   const paths = routes.map(route => route.path).sort()
   assert.deepEqual(paths, [
-    '/api/prtower/addWatch', '/api/prtower/cancelTask', '/api/prtower/catalog', '/api/prtower/pollNow',
+    '/api/prtower/addWatch', '/api/prtower/cancelTask', '/api/prtower/catalog', '/api/prtower/mergeFixPr', '/api/prtower/pollNow',
     '/api/prtower/refreshRepos', '/api/prtower/removeWatch', '/api/prtower/retryTask', '/api/prtower/saveSettings',
     '/api/prtower/state', '/api/prtower/updateWatch', '/api/prtower/workspaces',
   ])
