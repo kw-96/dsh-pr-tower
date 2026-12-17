@@ -1648,6 +1648,51 @@ test('after marking a Draft fix PR ready, auto merge re-reads mergeability and d
   }
 })
 
+test('auto merge treats a still-Draft re-read as retryable and merges after GitHub reports the PR ready', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 345, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 346, title: '[PR Tower] fix 345', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    // Simulate GitHub acknowledging `gh pr ready` yet still reporting the PR as Draft on the immediate re-read.
+    env.gh.markReady = async (repo, number) => { env.gh.calls.push(['ready', repo, number]) }
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/346')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, null)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_DRAFT')
+    assert.match(current.autoMergeError, /仍为 Draft/)
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'ready').length, 1)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+
+    // Once GitHub reports the PR as ready and mergeable, the next poll retries and merges it.
+    const pr = env.gh.prs.get('kw-96/demo#346')
+    pr.draft = false
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    await service.kickAutoMerge()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeError, null)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
 test('auto merge retries with the new head when the fix PR changes during the merge command', async () => {
   const { env, service } = await setup()
   try {
