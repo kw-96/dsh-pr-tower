@@ -249,7 +249,8 @@ export class GitClient {
 
     let worktreeExists = false
     try {
-      const stat = await fs.stat(worktreePath)
+      const stat = await fs.lstat(worktreePath)
+      if (stat.isSymbolicLink()) return skipResult('invalid', '隔离工作区路径是符号链接，已保留')
       if (!stat.isDirectory()) return skipResult('invalid', '隔离工作区路径不是目录，已保留')
       worktreeExists = true
     } catch (error) {
@@ -261,10 +262,19 @@ export class GitClient {
     if (worktreeExists) {
       let status
       let rev
+      let submoduleStatus = ''
       try {
-        const statusArgs = ['status', '--porcelain', '--untracked-files=all']
+        // Collapse whole ignored/untracked directories so large node_modules trees are not enumerated,
+        // and force submodule checks so .gitmodules ignore=all cannot hide local submodule edits.
+        const statusArgs = ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']
         if (includeIgnored !== true) statusArgs.push('--ignored')
         status = (await this.run(worktreePath, statusArgs, { timeoutMs: 60000 })).trim()
+        if (!status && includeIgnored !== true) {
+          // Superproject status does not report ignored files inside populated submodules; check each
+          // initialized submodule only when the default guard is active. Opt-in cleanup skips this.
+          const script = ['git', ...statusArgs].join(' ')
+          submoduleStatus = (await this.run(worktreePath, ['submodule', 'foreach', '--recursive', '--quiet', script], { timeoutMs: 120000 })).trim()
+        }
         rev = (await this.run(worktreePath, ['rev-parse', 'HEAD'], { timeoutMs: 30000 })).trim()
       } catch (error) {
         throw new Error(`隔离工作区状态无法读取，已保留待重试：${safeMessage(error, 300)}`)
@@ -276,6 +286,13 @@ export class GitClient {
           return skipResult('ignored-files', truncate(`隔离工作区存在被 .gitignore 忽略的本地文件/目录，已保留：${lines.slice(0, 8).join('；')}`, 800))
         }
         return skipResult('worktree-dirty', truncate(`隔离工作区有未提交或未跟踪的改动，已保留：${status}`, 800))
+      }
+      if (submoduleStatus) {
+        const lines = submoduleStatus.split(/\r?\n/).filter(Boolean)
+        if (lines.every(line => line.startsWith('!!'))) {
+          return skipResult('ignored-files', truncate(`隔离工作区子模块内存在被 .gitignore 忽略的本地文件/目录，已保留：${lines.slice(0, 8).join('；')}`, 800))
+        }
+        return skipResult('worktree-dirty', truncate(`隔离工作区子模块内有未提交或未跟踪的改动，已保留：${submoduleStatus}`, 800))
       }
       worktreeHead = rev.toLowerCase()
     }
@@ -294,12 +311,17 @@ export class GitClient {
     const localExists = Boolean(localHead)
 
     const remoteRef = `refs/heads/${branchName}`
+    const baseName = typeof baseBranch === 'string' ? baseBranch.trim() : ''
+    const baseRef = !head && validToken(baseName) ? `refs/heads/${baseName}` : null
     let remoteHead = null
+    let baseHead = null
     try {
-      const out = await this.run(root, ['ls-remote', '--heads', remoteName, remoteRef], { timeoutMs: 120000 })
+      const out = await this.run(root, ['ls-remote', '--heads', remoteName, remoteRef, ...(baseRef ? [baseRef] : [])], { timeoutMs: 120000 })
       for (const line of out.split(/\r?\n/)) {
         const [sha, ref] = line.split('\t')
-        if (ref === remoteRef && /^[0-9a-f]{7,64}$/i.test(String(sha || ''))) remoteHead = sha.toLowerCase()
+        if (!/^[0-9a-f]{7,64}$/i.test(String(sha || ''))) continue
+        if (ref === remoteRef) remoteHead = sha.toLowerCase()
+        else if (baseRef && ref === baseRef) baseHead = sha.toLowerCase()
       }
     } catch (error) {
       throw new Error(`无法查询远端分支 ${remoteName}/${branchName}，已保留待重试：${safeMessage(error, 300)}`)
@@ -307,13 +329,16 @@ export class GitClient {
 
     if (!head) {
       // Older tasks may not have fixPrHeadSha recorded. Only accept the remote branch head as
-      // the merged head after proving it is already an ancestor of the fetched target branch.
+      // the merged head after proving it is already an ancestor of the target branch tip
+      // observed alongside it. Use that explicit SHA instead of shared FETCH_HEAD, which
+      // concurrent fetches in the same repository can overwrite.
       if (!remoteHead) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录且远端分支不存在，已保留以便核对')
-      if (!validToken(typeof baseBranch === 'string' ? baseBranch.trim() : '')) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录，已保留以便核对')
+      if (!baseRef) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录，已保留以便核对')
+      if (!baseHead) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录且远端目标分支不存在，已保留')
       let fetchedBase = null
       try {
-        await this.fetchBranch(root, remoteName, baseBranch.trim())
-        fetchedBase = (await this.run(root, ['merge-base', remoteHead, 'FETCH_HEAD'], { timeoutMs: 30000 })).trim().toLowerCase()
+        await this.fetchBranch(root, remoteName, baseName)
+        fetchedBase = (await this.run(root, ['merge-base', remoteHead, baseHead], { timeoutMs: 30000 })).trim().toLowerCase()
       } catch (error) {
         throw new Error(`无法确认远端分支已并入目标分支，已保留待重试：${safeMessage(error, 300)}`)
       }
@@ -338,7 +363,8 @@ export class GitClient {
     }
     let deletedRemoteBranch = false
     if (remoteHead) {
-      await this.run(root, ['push', remoteName, '--delete', remoteRef], { timeoutMs: 120000 })
+      // Lease on the verified head so a concurrent push after ls-remote cannot be deleted.
+      await this.run(root, ['push', `--force-with-lease=${remoteRef}:${head}`, remoteName, '--delete', remoteRef], { timeoutMs: 120000 })
       deletedRemoteBranch = true
     }
     return { cleaned: true, removedWorktree, deletedLocalBranch, deletedRemoteBranch, head }

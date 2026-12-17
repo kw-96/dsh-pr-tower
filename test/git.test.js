@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { GitClient, GitError, scrubbedGitEnv } from '../src/host/git.js'
@@ -179,9 +179,122 @@ test('GitClient.cleanupMergedWorktree removes clean merged worktree, local branc
     assert.equal(result.deletedRemoteBranch, true)
     const statusCall = calls.find(call => call.cwd === worktreePath && call.gitCommand[0] === 'status')
     assert.ok(statusCall.gitCommand.includes('--ignored'), 'default cleanup checks ignored local files too')
+    assert.ok(statusCall.gitCommand.includes('--untracked-files=normal'), 'whole directories are collapsed instead of enumerating every ignored file')
+    assert.equal(statusCall.gitCommand.includes('--untracked-files=all'), false)
+    assert.ok(statusCall.gitCommand.includes('--ignore-submodules=none'), 'submodule dirtiness cannot be hidden by ignore=all')
     assert.ok(calls.some(call => call.cwd === root && call.gitCommand[0] === 'worktree' && call.gitCommand[1] === 'remove' && call.gitCommand[2] === '--force'))
     assert.ok(calls.some(call => call.cwd === root && call.gitCommand[0] === 'branch' && call.gitCommand[1] === '-D' && call.gitCommand[2] === branch))
-    assert.ok(calls.some(call => call.cwd === root && call.gitCommand[0] === 'push' && call.gitCommand[2] === '--delete' && call.gitCommand[3] === `refs/heads/${branch}`))
+    assert.ok(calls.some(call => call.cwd === root && call.gitCommand[0] === 'push'
+      && call.gitCommand[1] === `--force-with-lease=refs/heads/${branch}:${head}`
+      && call.gitCommand[3] === '--delete' && call.gitCommand[4] === `refs/heads/${branch}`))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('GitClient.cleanupMergedWorktree rejects a symbolic-link worktree path before running Git', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'prtower-clean-link-'))
+  let link = null
+  try {
+    const target = path.join(root, 'real')
+    await mkdir(target)
+    link = path.join(root, 'wt')
+    await symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+    let called = false
+    const runner = async () => { called = true; return { stdout: '' } }
+    const result = await new GitClient({ runner }).cleanupMergedWorktree({
+      root, worktreePath: link, branch: 'pr-tower/fix-17-link', expectedHead: 'a'.repeat(40), remote: 'origin',
+    })
+    assert.equal(result.cleaned, false)
+    assert.equal(result.code, 'invalid')
+    assert.match(result.skipped, /符号链接/)
+    assert.equal(called, false, 'symbolic links are rejected before any Git command or deletion')
+  } finally {
+    if (link) await unlink(link).catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('GitClient.cleanupMergedWorktree treats dirty submodule content as worktree-dirty even when ignore=all hides it', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'prtower-clean-submodule-'))
+  try {
+    const worktreePath = path.join(root, 'wt')
+    await mkdir(worktreePath)
+    const head = 'c'.repeat(40)
+    const branch = 'pr-tower/fix-18-submodule'
+    const calls = []
+    const runner = async (command, args) => {
+      const cwd = args[1]
+      const gitCommand = gitArgs(args)
+      calls.push({ cwd, gitCommand })
+      if (cwd === worktreePath) {
+        if (gitCommand[0] === 'status') {
+          // Mirrors real Git: .gitmodules ignore=all yields an empty status unless the guard overrides it.
+          return { stdout: gitCommand.includes('--ignore-submodules=none') ? ' M mod\n' : '' }
+        }
+        if (gitCommand[0] === 'rev-parse' && gitCommand[1] === 'HEAD') return { stdout: `${head}\n` }
+      }
+      if (cwd === root) {
+        if (gitCommand[0] === 'for-each-ref') return { stdout: `${head} refs/heads/${branch}\n` }
+        if (gitCommand[0] === 'ls-remote') return { stdout: `${head}\trefs/heads/${branch}\n` }
+        return { stdout: '' }
+      }
+      return { stdout: '' }
+    }
+    const result = await new GitClient({ runner }).cleanupMergedWorktree({
+      root, worktreePath, branch, expectedHead: head, baseBranch: 'main', remote: 'origin',
+    })
+    assert.equal(result.cleaned, false)
+    assert.equal(result.code, 'worktree-dirty')
+    assert.match(result.skipped, /M mod/)
+    assert.equal(calls.some(call => ['worktree', 'branch', 'push'].includes(call.gitCommand[0])), false,
+      'uncommitted edits inside a submodule must keep the whole worktree')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('GitClient.cleanupMergedWorktree preserves ignored files inside populated submodules by default and removes them only with opt-in', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'prtower-clean-submodule-ignored-'))
+  try {
+    const worktreePath = path.join(root, 'wt')
+    await mkdir(worktreePath)
+    const head = 'e'.repeat(40)
+    const branch = 'pr-tower/fix-19-submodule-ignored'
+    const calls = []
+    const runner = async (command, args) => {
+      const cwd = args[1]
+      const gitCommand = gitArgs(args)
+      calls.push({ cwd, gitCommand })
+      if (cwd === worktreePath) {
+        if (gitCommand[0] === 'status') return { stdout: '' }
+        if (gitCommand[0] === 'submodule' && gitCommand[1] === 'foreach') {
+          assert.ok(gitCommand.at(-1).startsWith('git status '))
+          assert.ok(gitCommand.at(-1).includes('--ignored'), 'default submodule guard inspects ignored local files')
+          return { stdout: '!! .env\n!! node_modules/\n' }
+        }
+        if (gitCommand[0] === 'rev-parse' && gitCommand[1] === 'HEAD') return { stdout: `${head}\n` }
+      }
+      if (cwd === root) {
+        if (gitCommand[0] === 'for-each-ref') return { stdout: `${head} refs/heads/${branch}\n` }
+        if (gitCommand[0] === 'ls-remote') return { stdout: `${head}\trefs/heads/${branch}\n` }
+        return { stdout: '' }
+      }
+      return { stdout: '' }
+    }
+    const git = new GitClient({ runner })
+    const safe = await git.cleanupMergedWorktree({ root, worktreePath, branch, expectedHead: head, baseBranch: 'main', remote: 'origin' })
+    assert.equal(safe.cleaned, false)
+    assert.equal(safe.code, 'ignored-files')
+    assert.match(safe.skipped, /子模块内存在被 \.gitignore 忽略/)
+    assert.match(safe.skipped, /node_modules/)
+    assert.equal(calls.some(call => ['worktree', 'branch', 'push'].includes(call.gitCommand[0])), false)
+
+    const callsBefore = calls.length
+    const explicit = await git.cleanupMergedWorktree({ root, worktreePath, branch, expectedHead: head, baseBranch: 'main', remote: 'origin', includeIgnored: true })
+    assert.equal(explicit.cleaned, true)
+    assert.equal(calls.slice(callsBefore).some(call => call.gitCommand[0] === 'submodule'), false,
+      'explicit opt-in allows removing ignored submodule artifacts')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -252,6 +365,7 @@ test('GitClient.cleanupMergedWorktree accepts a merge-proven remote head for leg
     const worktreePath = path.join(root, 'wt')
     await mkdir(worktreePath)
     const mergedHead = 'd'.repeat(40)
+    const baseHead = 'e'.repeat(40)
     const branch = 'pr-tower/fix-14-aaa'
     const calls = []
     let mergeBaseSucceeds = true
@@ -265,7 +379,10 @@ test('GitClient.cleanupMergedWorktree accepts a merge-proven remote head for leg
       }
       if (cwd === root) {
         if (gitCommand[0] === 'for-each-ref') return { stdout: `${mergedHead} refs/heads/${branch}\n` }
-        if (gitCommand[0] === 'ls-remote') return { stdout: `${mergedHead}\trefs/heads/${branch}\n` }
+        if (gitCommand[0] === 'ls-remote') {
+          const baseLine = gitCommand.includes('refs/heads/main') ? `${baseHead}\trefs/heads/main\n` : ''
+          return { stdout: `${mergedHead}\trefs/heads/${branch}\n${baseLine}` }
+        }
         if (gitCommand[0] === 'fetch') return { stdout: '' }
         if (gitCommand[0] === 'merge-base') {
           return { stdout: `${mergeBaseSucceeds ? mergedHead : '0'.repeat(40)}\n` }
@@ -278,7 +395,10 @@ test('GitClient.cleanupMergedWorktree accepts a merge-proven remote head for leg
     const merged = await git.cleanupMergedWorktree({ root, worktreePath, branch, expectedHead: null, baseBranch: 'main', remote: 'origin' })
     assert.equal(merged.cleaned, true)
     assert.ok(calls.some(call => call.gitCommand[0] === 'fetch' && call.gitCommand.includes('main')))
-    assert.ok(calls.some(call => call.gitCommand[0] === 'merge-base' && call.gitCommand[1] === mergedHead && call.gitCommand[2] === 'FETCH_HEAD'))
+    assert.ok(calls.some(call => call.gitCommand[0] === 'ls-remote' && call.gitCommand.includes('refs/heads/main')))
+    assert.ok(calls.some(call => call.gitCommand[0] === 'merge-base' && call.gitCommand[1] === mergedHead && call.gitCommand[2] === baseHead),
+      'legacy proof compares against the base tip observed with ls-remote instead of shared FETCH_HEAD')
+    assert.equal(calls.some(call => call.gitCommand.includes('FETCH_HEAD')), false)
 
     mergeBaseSucceeds = false
     const callsBefore = calls.length
@@ -376,7 +496,7 @@ test('GitClient.cleanupMergedWorktree throws transient verification failures ins
         if (gitCommand[0] === 'for-each-ref') return { stdout: `${head} refs/heads/${branch}\n` }
         if (gitCommand[0] === 'ls-remote') {
           if (failure === 'remote') throw new Error('ls-remote timeout')
-          return { stdout: `${head}\trefs/heads/${branch}\n` }
+          return { stdout: `${head}\trefs/heads/${branch}\n${'9'.repeat(40)}\trefs/heads/main\n` }
         }
         if (gitCommand[0] === 'fetch') {
           if (failure === 'fetch') throw new Error('fetch network error')
