@@ -4,7 +4,7 @@
 
 **PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的**共享防护塔会话**中发起任务（同一工作区复用一个 DSH 会话处理多个 PR，每个 PR 仍使用独立的隔离 Git worktree 与任务分支），由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；共享会话累计达到 50 轮仍未完成当前任务时，自动新建下一个会话并携带交接摘要继续。
 
-> 当前版本：**0.3.0**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
+> 当前版本：**0.3.1**，`engines.dsh` 声明范围为 **`>=0.1.7-rc.2 <0.4.0-0`**（基于旧版官方包 API 面核对）。**DSH 0.3.0-rc.2 是当前实机验证基线**；0.1.7-rc.2 至 0.2.x 为向后兼容模式，由 API 对照与单元测试覆盖，未逐版本实机验证，部署前请在目标 DSH 版本测试。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
 
 ![PR Tower icon](icon.svg)
 
@@ -48,15 +48,18 @@
 ### 方式二：从 DSH 插件市场或 GitHub 安装
 
 - **DSH 插件市场（dshmarket）**：安装 `dshmarket` 后，在市场的“发现”中搜索 **PR 防护塔** 或 `dsh-pr-tower`，按卡片提示安装。
-- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.3.0`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.3.0`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
-- **预构建包**：从 [GitHub Release v0.3.0](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.3.0/dsh-pr-tower-0.3.0.tgz) 下载 `dsh-pr-tower-0.3.0.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
+- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.3.1`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.3.1`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
+- **预构建包**：从 [GitHub Release v0.3.1](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.3.1/dsh-pr-tower-0.3.1.tgz) 下载 `dsh-pr-tower-0.3.1.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
 - **GitHub 源码**：仓库地址为 `https://github.com/kw-96/dsh-pr-tower`，可用 `dsh plugin --profile <profile> add github:kw-96/dsh-pr-tower` 安装（本插件零 npm 依赖、无需构建）。
 
 > **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
 
 ## 前置条件
 
-1. **DSH 0.3.0-rc.2 或兼容版本**（`engines.dsh` 为 `^0.3.0-rc.2`）。需要同进程内有 `agents`、`workspaceRegistry`、`workingDirectory`、`connection` 等服务；模型配置需要 `modelController` / `agentDefaultModel`；权限预设需要 `permissionPresets`。
+1. **DSH `>=0.1.7-rc.2 <0.4.0-0`**（`engines.dsh` 声明范围；包含 0.1.7-rc.2 起的 0.1.x、全部 0.2.x、0.3.0-alpha/rc 与后续 0.3.x，不包含 0.4.0 及更早于 0.1.7-rc.2 的版本）。0.1.7-rc.2 起才具备本插件依赖的 `agents`、`workspaceRegistry`、`agentPresets`、`permissionPresets`、`sessionTitle`、`connection.fetch` 等 Host/Client 接口，因此没有照抄 `>=0.0.1-rc.1`。该范围按官方包 API 面核定；当前实机验证基线为 0.3.0-rc.2，旧版兼容路径未逐版本实机验证。
+   - **DSH 0.2.1-alpha.2 及以上**：按当前接口预期保持原共享会话路径，包括同工作区共享会话、切换 worktree、跨任务累计轮次与接力（0.3.0-rc.2 实机验证；0.2.x 未逐版本实机验证）。
+   - **DSH 0.1.7-rc.2 至 0.2.1-alpha.1（旧版兼容模式，单元测试覆盖）**：这些版本还没有 `workingDirectory` 服务，Session 的 `header.cwd` 固定。插件会为每个任务新建独立 Session 并把 `cwd` 直接设为该任务的隔离 worktree，任务结束/重试仍可正常运行；因旧版 workspace 注册表只接受位于 workspace 根目录的 Session，旧版不会把该 Session 挂入 workspace 会话列表（`attachSession`），也不会跨任务复用共享会话或累计轮次。从更早插件版本遗留的运行中任务如仍指向 workspace 根目录 Session，协调时会取消旧 Agent 并迁移到隔离 worktree 的新 Session。模型目录 `modelController` / `agentDefaultModel` 为可选增强，缺失时沿用 DSH 默认模型。
+   - 本包未声明 DSH peerDependencies；不同历史 DSH 版本的插件管理器对 `engines.dsh` / peerDependencies 的检查与拒绝行为不同，未在全部历史版本实机验证，安装时如遇兼容性判定请以目标版本实测为准。
 2. **宿主机已安装并登录 GitHub CLI**：
    ```sh
    gh auth login
@@ -173,7 +176,7 @@ PR_TOWER_FIX_PR: https://github.com/owner/repo/pull/123   # 创建修复 PR 时�
 - 0.1.7 新增持久化设置 `settings.autoMergeFixPr`；0.1.6 不认识该键，若在 0.1.7 保存过设置后回退到 0.1.6，旧版会把整个 `settings` 重置为默认值。降级前请备份 `state.json` 并手动移除该键，或恢复旧版备份。0.1.7 起 `normalizeState` 会忽略未来版本的未知设置键，避免单个新字段导致整组设置丢失。
 - GitHub Search API 单次查询最多 5 页（500 条命中）；对每周合入数百 PR 的超大仓库，需缩短轮询间隔或按分支拆分监控。
 - 使用独立 git worktree；如果目标仓库已经在同一路径/分支存在同名 worktree，会复用已有目录（重试场景）。已合并修复 PR 的 worktree 与本地/远端 `pr-tower/fix-…` 分支会在安全校验通过后由后台 worker 自动清理；默认只要发现任何被 `.gitignore` 忽略的文件就保留整个 worktree（可显式开启 `cleanupIgnoredArtifacts` 同时删除，开启前请确认 ignored 文件中没有需要保留的 `.env`、本地笔记或未提交内容）。失败、阻塞、取消、已关闭或未完成任务留下的 worktree/分支会保留供检查。清理不处理用户自己的工作区、其他分支或目标分支。
-- 契约依赖 DSH 0.3.0-rc.2 的服务形态；升级 DSH 后请先在有代表性的测试实例验证再使用。
+- `engines.dsh` 声明范围为 `>=0.1.7-rc.2 <0.4.0-0`（`0.4.0-alpha.*`/`0.4.0` 被排除）；下限按官方包中实际存在的 Host/Client API 核定，当前实机验证基线为 DSH 0.3.0-rc.2。0.1.7-rc.2 至 0.2.x 的旧版兼容路径（含缺少 `workingDirectory` 时的独立 Session/worktree cwd 回退、遗留运行中任务迁移）仅由单元测试覆盖，未逐版本实机验证；升级 DSH 或使用旧版前请先在有代表性的测试实例验证再使用。
 - 没有在多个 GitHub 账号/Enterprise host 间切换的专门 UI；`gh` 当前 active 账号即插件使用的账号。
 
 ## 开发与测试

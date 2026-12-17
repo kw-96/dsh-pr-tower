@@ -21,7 +21,7 @@
 
 ## 使用前提
 
-- DSH `0.3.0-rc.2` 及兼容版本；Host 进程运行中才会轮询。
+- DSH `engines.dsh` 声明范围 `>=0.1.7-rc.2 <0.4.0-0`（Host 进程运行中才会轮询）。当前实机验证基线为 DSH 0.3.0-rc.2；0.1.7-rc.2 至 0.2.x 为按官方包 API 面对照并仅由单元测试覆盖的兼容模式，未逐版本实机验证。DSH `0.2.1-alpha.2` 及以上按当前接口预期保持同工作区共享会话/worktree 切换；`0.1.7-rc.2` 至 `0.2.1-alpha.1` 缺少 `workingDirectory` 服务，插件退化为每任务独立 Session 且 `cwd` 直接指向该任务隔离 worktree（不加入旧版 workspace 会话列表、不跨任务复用，遗留运行中任务会迁移到隔离 worktree 的新 Session）；下限由 `agents`、`workspaceRegistry`、`agentPresets`、`permissionPresets`、`sessionTitle`、`connection.fetch` 等接口首次同时可用决定。
 - 宿主机安装并登录 `gh`（`gh auth status` 成功；私有仓库与 push 需要 `repo` scope），并安装 `git`。
 - 绑定的工作区目录是带有可用 `origin` 远端的 Git 仓库目录；DSH 中已有可用模型。
 

@@ -3543,6 +3543,103 @@ test('manually retrying a failed conflict repair keeps conflict instructions and
   }
 })
 
+test('legacy DSH without workingDirectory creates a dedicated Session in each task worktree instead of reusing a fixed-cwd Session', async () => {
+  const { env, service } = await setup()
+  try {
+    delete env.services.workingDirectory
+    await service.saveSettings({ maxConcurrentTasks: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 460, title: 'legacy first', mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 461, title: 'legacy second', mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.status === 'running' && t.currentSessionId), 2000, 'first legacy task')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'first legacy task start to settle')
+    assert.equal(first.roundsUsed, 1)
+    assert.equal(env.agents.created.length, 1)
+    assert.equal(env.agents.created[0].meta.cwd, first.worktreePath, 'legacy Session is created directly in the task worktree')
+    assert.notEqual(first.worktreePath, first.workspacePath)
+    assert.equal(env.workspaceSelections.length, 0)
+    const workspace = env.workspaces.list()[0]
+    assert.equal(workspace.attached.length, 0, 'legacy workspace registry is not asked to attach a worktree-cwd Session')
+    assert.equal(workspace.sessionIds.includes(first.currentSessionId), false)
+    const firstAgent = env.agents.created[0].agent
+    const firstPrompt = firstAgent.followups[0].content[0].text
+    assert.ok(firstPrompt.includes('PR：#460'))
+    assert.equal(firstPrompt.includes('共享会话说明'), false)
+    assert.ok(env.permissionPresets.some(entry => entry.sessionId === first.currentSessionId && entry.name === 'danger-full-access'))
+    assert.ok(env.approvalPolicies.some(entry => entry.agentId === first.currentSessionId && entry.policy === 'never'))
+    emitAssistant(firstAgent, '无需修改。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成第一个')
+    await service.reconcileAll()
+    const secondQueued = Object.values(service.store.snapshot().tasks).find(t => t.id !== first.id)
+    assert.equal(secondQueued.status, 'queued')
+    await service.startQueued()
+    const second = await waitFor(() => {
+      const current = service.store.snapshot().tasks[secondQueued.id]
+      return current.status === 'running' && current.currentSessionId ? current : null
+    }, 2000, 'second legacy task')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'second legacy task start to settle')
+    assert.notEqual(second.currentSessionId, first.currentSessionId, 'legacy mode never reuses a Session whose cwd cannot be switched')
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.created[1].meta.cwd, second.worktreePath)
+    assert.equal(second.roundsUsed, 1)
+    const secondAgent = env.agents.created[1].agent
+    const secondPrompt = secondAgent.followups[0].content[0].text
+    assert.ok(secondPrompt.includes('PR：#461'))
+    assert.equal(secondPrompt.includes('共享会话说明'), false)
+    assert.equal(workspace.attached.length, 0)
+    const key = `id:${second.workspaceId}`
+    const record = service.store.snapshot().workspaceSessions[key]
+    assert.equal(record.sessionId, second.currentSessionId)
+    assert.equal(record.sequence, 2)
+    assert.equal(record.roundsUsed, 1)
+    assert.ok(env.permissionPresets.some(entry => entry.sessionId === second.currentSessionId && entry.name === 'danger-full-access'))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('a running task carried over from a workspace-root Session is handed off to a dedicated Session in its legacy worktree', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 470, title: 'legacy running upgrade', mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const task = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.status === 'running' && t.currentSessionId), 2000, 'running task before legacy upgrade')
+    await waitFor(() => !service.runtime.activeStarts.has(task.id), 2000, 'running task start to settle')
+    const oldAgent = env.agents.get(task.currentSessionId)
+    const oldSessionId = task.currentSessionId
+    assert.ok(oldAgent)
+    assert.notEqual(oldAgent.session.header.cwd, task.worktreePath, 'old Session was created in the workspace root')
+
+    // Simulate the Host being upgraded from a plugin that ran on a legacy DSH without workingDirectory.
+    delete env.services.workingDirectory
+    await service.reconcileAll()
+    const migrated = service.store.snapshot().tasks[task.id]
+    assert.equal(migrated.status, 'running')
+    assert.notEqual(migrated.currentSessionId, oldSessionId)
+    assert.equal(migrated.handoffCount, 1)
+    assert.equal(migrated.roundsUsed, 1)
+    assert.equal(env.agents.get(oldSessionId), undefined, 'the workspace-root Agent is disposed')
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.created[1].meta.cwd, task.worktreePath)
+    const newAgent = env.agents.get(migrated.currentSessionId)
+    assert.ok(newAgent)
+    const prompt = newAgent.followups[0].content[0].text
+    assert.ok(prompt.includes('旧版 DSH 不支持切换工作目录'))
+    assert.ok(prompt.includes(task.worktreePath))
+    assert.ok(prompt.includes('会话恢复失败'))
+    assert.equal(service.store.snapshot().workspaceSessions[`id:${task.workspaceId}`].sessionId, migrated.currentSessionId)
+    const workspace = env.workspaces.list()[0]
+    assert.equal(workspace.attached.includes(migrated.currentSessionId), false, 'legacy replacement Session is not attached to the root workspace')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
 test('cleanup rejects linked worktree paths that resolve outside the managed root or redirect to another worktree', async () => {
   const { env, service } = await setup()
   const links = []

@@ -33,6 +33,21 @@ async function disposeAsync(resource) {
   }
 }
 
+/** Compare absolute filesystem paths, resolving symlinks/junctions when both exist and tolerating Windows case differences. */
+async function sameFsPath(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string' || !left || !right) return false
+  const a = path.resolve(left)
+  const b = path.resolve(right)
+  const same = (one, two) => process.platform === 'win32' ? one.toLowerCase() === two.toLowerCase() : one === two
+  if (same(a, b)) return true
+  try {
+    const [realA, realB] = await Promise.all([fs.realpath(a), fs.realpath(b)])
+    return same(realA, realB)
+  } catch {
+    return false
+  }
+}
+
 /** Build a plain user-role message without importing DSH internals. */
 export function makeUserMessage(text) {
   return {
@@ -738,6 +753,10 @@ export class PrTowerService {
     const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
     const agents = this.service('agents')
     if (!agents || typeof agents.create !== 'function') throw new TowerError('DSH agents 服务不可用', 'PRTOWER_NO_AGENTS')
+    // DSH 0.1.7–0.2.1-alpha.1 has no workingDirectory service: a Session's header.cwd is fixed.
+    // Fall back to a dedicated Session created directly in each task's worktree (no cross-task reuse).
+    const workingDirectory = this.service('workingDirectory')
+    const legacyWorktreeCwd = !(workingDirectory && typeof workingDirectory.set === 'function')
     const workspaceKey = workspaceKeyFor(task)
     const existing = state.workspaceSessions?.[workspaceKey] || null
     const previousSequence = Number.isFinite(existing?.sequence) ? Number(existing.sequence) : 0
@@ -746,7 +765,7 @@ export class PrTowerService {
     const presetName = settings.agentPreset || 'standard'
     const autoApprove = settings.autoApprove !== false
 
-    const canReuse = !forceNew && (kind === 'initial' || kind === 'retry' || kind === 'conflict') && this.sessionMatchesTask(existing, task, settings)
+    const canReuse = !legacyWorktreeCwd && !forceNew && (kind === 'initial' || kind === 'retry' || kind === 'conflict') && this.sessionMatchesTask(existing, task, settings)
     if (canReuse) {
       const sessionId = existing.sessionId
       let agent = null
@@ -831,6 +850,7 @@ export class PrTowerService {
     const sequence = previousSequence + 1
     const sessionId = `prtower-${randomUUID()}`
     let title = this.sessionTitleFor(task, settings, workspaceTitle, sequence)
+    const sessionCwd = legacyWorktreeCwd ? (task.worktreePath || workspace.path) : workspace.path
     const presets = this.service('agentPresets')
     let scope = null
     let preset = null
@@ -844,7 +864,7 @@ export class PrTowerService {
       handle = await agents.create({
         sessionId,
         meta: {
-          cwd: workspace.path,
+          cwd: sessionCwd,
           ...(preset ? { agentPreset: preset.id } : {}),
         },
         agentOptions: resolvedAgentOptions,
@@ -856,8 +876,13 @@ export class PrTowerService {
       this.runtime.handleOwners.set(sessionId, taskId)
       const agent = handle.agent
       if (!agent) throw new TowerError('DSH 没有返回 Agent', 'PRTOWER_NO_AGENT')
-      await workspace.attachSession(sessionId)
-      attached = true
+      if (legacyWorktreeCwd) {
+        // Old workspace registries reject a Session whose header.cwd is not the workspace root.
+        this.info(`workingDirectory service unavailable; task ${taskId} uses a dedicated Session in ${sessionCwd}`)
+      } else {
+        await workspace.attachSession(sessionId)
+        attached = true
+      }
       await this.applyRuntimePolicy(agent, task, settings)
       const titles = this.service('sessionTitle')
       if (titles && typeof titles.rename === 'function') {
@@ -1274,6 +1299,20 @@ export class PrTowerService {
       }
       task = fresh
       settings = this.store.snapshot().settings
+    }
+    const workingDirectory = this.service('workingDirectory')
+    const legacyWorktreeCwd = !(workingDirectory && typeof workingDirectory.set === 'function')
+    const sessionCwd = agent?.session?.header?.cwd
+    if (legacyWorktreeCwd && task.worktreePath && !(await sameFsPath(sessionCwd, task.worktreePath))) {
+      // A running task carried over from an older plugin/DSH version may still point at a Session created
+      // in the workspace root (fixed cwd). Never let it keep editing the main checkout: hand off to a new
+      // dedicated Session created directly in this task's worktree by createSessionInternal().
+      try { agent.cancel?.({ kind: 'hook', reason: 'pr-tower: legacy session cwd is not the task worktree' }) } catch { /* cancellation is best effort */ }
+      this.warn(`legacy session ${task.currentSessionId} for task ${taskId} has cwd ${sessionCwd || '(unknown)'} instead of worktree ${task.worktreePath}; handing off`)
+      await this.handoffTask(taskId, agent, '', null, {
+        recoveryError: `旧版 DSH 不支持切换工作目录：已有 Session 的 cwd 为 ${sessionCwd || '未知'}，不是任务隔离 worktree ${task.worktreePath}；已改在隔离 worktree 中新建 Session 继续。`,
+      })
+      return
     }
     const sessionRecord = this.store.snapshot().workspaceSessions?.[workspaceKeyFor(task)]
     if (sessionRecord && sessionRecord.sessionId === task.currentSessionId && sessionRecord.title && agent.session) {
