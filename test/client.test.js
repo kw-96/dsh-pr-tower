@@ -76,3 +76,136 @@ test('client apply registers localized dictionaries, main panel and sidebar entr
     assert.doesNotThrow(() => dispose())
   }
 })
+
+function sameDeps(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
+}
+
+async function bootClientWithHooks() {
+  let definition = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(def) { definition = def } } },
+    setInterval: () => 0, clearInterval: () => {}, setTimeout, clearTimeout,
+  }
+  vm.runInNewContext(await readFile(path.join(root, 'client.js'), 'utf8'), sandbox)
+  const hooks = []
+  let pendingEffects = []
+  let cursor = 0
+  let dirty = false
+  const React = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children } },
+    useState(initial) {
+      const index = cursor++
+      if (!(index in hooks)) hooks[index] = { value: typeof initial === 'function' ? initial() : initial }
+      const slot = hooks[index]
+      return [slot.value, next => {
+        const value = typeof next === 'function' ? next(slot.value) : next
+        if (!Object.is(value, slot.value)) { slot.value = value; dirty = true }
+      }]
+    },
+    useRef(initial) { const index = cursor++; if (!(index in hooks)) hooks[index] = { current: initial }; return hooks[index] },
+    useCallback(fn, deps) { const index = cursor++; if (!hooks[index] || !sameDeps(hooks[index].deps, deps)) hooks[index] = { value: fn, deps }; return hooks[index].value },
+    useMemo(fn, deps) { const index = cursor++; if (!hooks[index] || !sameDeps(hooks[index].deps, deps)) hooks[index] = { value: fn(), deps }; return hooks[index].value },
+    useEffect(fn, deps) {
+      const index = cursor++
+      const previous = hooks[index]
+      if (previous && sameDeps(previous.deps, deps)) return
+      hooks[index] = { deps }
+      pendingEffects.push(() => {
+        previous?.cleanup?.()
+        const cleanup = fn()
+        if (typeof cleanup === 'function') hooks[index].cleanup = cleanup
+      })
+    },
+  }
+  const plugin = definition.factory(name => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
+  const slots = []
+  let localeDicts = null
+  const ctx = {
+    locale: { register(namespace, dicts) { localeDicts = dicts; return () => {} }, bind() { return key => localeDicts.zh[key] ?? key } },
+    slots: { inject(name, callback) { return callback() }, register(options, component) { slots.push({ options, component }); return () => {} } },
+    effect(fn) { fn() },
+    get() { return undefined },
+  }
+  plugin.apply(ctx)
+  const main = slots.find(slot => slot.options.name === 'main')
+  async function render(props) {
+    let tree = null
+    for (let pass = 0; pass < 20; pass += 1) {
+      cursor = 0
+      dirty = false
+      tree = main.component(props)
+      const queued = pendingEffects
+      pendingEffects = []
+      for (const effect of queued) effect()
+      await new Promise(resolve => setImmediate(resolve))
+      if (!dirty && pendingEffects.length === 0) return tree
+    }
+    throw new Error('client render did not settle')
+  }
+  return { render, localeDicts }
+}
+
+function flattenText(node, out = []) {
+  if (node === null || node === undefined || typeof node === 'boolean') return out
+  if (typeof node === 'string' || typeof node === 'number') { out.push(String(node)); return out }
+  if (Array.isArray(node)) { for (const child of node) flattenText(child, out); return out }
+  if (node.children) flattenText(node.children, out)
+  return out
+}
+
+function findNodes(node, predicate, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const child of node) findNodes(child, predicate, out); return out }
+  if (predicate(node)) out.push(node)
+  if (node.children) findNodes(node.children, predicate, out)
+  return out
+}
+
+test('task cards show manual merge errors alongside auto-merge errors and keep the pending hint accurate', async () => {
+  const { render, localeDicts } = await bootClientWithHooks()
+  const t = key => localeDicts.zh[key] ?? key
+  const makeTask = overrides => ({
+    id: 'task-1', repo: 'kw-96/demo', number: 8, title: 'fix: cache invalidation', url: 'https://github.com/kw-96/demo/pull/8',
+    mergeCommitSha: 'a'.repeat(40), mode: 'review-fix', status: 'done', phase: 'done', roundsUsed: 2, maxRounds: 50, handoffCount: 0, maxHandoffs: 2,
+    createdAt: '2026-12-15T12:00:00.000Z', updatedAt: '2026-12-15T12:00:00.000Z',
+    fixBranch: 'pr-tower/fix-8-aaaaaaa', fixPrUrl: 'https://github.com/kw-96/demo/pull/301', fixPrState: 'open', fixPrDraft: false, fixPrMergedAt: null,
+    autoMergeRequestedAt: '2026-12-15T12:00:00.000Z', autoMergeError: null, autoMergeErrorCode: null, autoMergeTerminal: false,
+    fixPrMergeError: null, fixPrMergeErrorCode: null,
+    worktreePath: '/tmp/wt', workspacePath: '/tmp/repo', sessionIds: ['s1'], currentSessionId: 's1', summary: 'done', error: null, ...overrides,
+  })
+  const renderTaskTexts = async (tasks, settingsPatch = {}) => {
+    const snapshot = {
+      settings: { enabled: true, autoMergeFixPr: true, maxRounds: 50, maxHandoffs: 2, ...settingsPatch },
+      watches: [], tasks, repos: { items: [], fetchedAt: '2026-12-15T12:00:00.000Z', error: null },
+      runtime: { githubAuth: { ready: true }, lastPollAt: '2026-12-15T12:00:00.000Z', polling: false },
+    }
+    const api = {
+      call: async name => name === 'state' ? { ok: true, value: snapshot } : { ok: true, value: [] },
+      openSession: async () => true,
+    }
+    let tree = await render({ api, t })
+    const tasksTab = findNodes(tree, node => node.props?.role === 'tab' && flattenText(node).join('').includes(t('tab.tasks')))[0]
+    assert.ok(tasksTab, 'tasks tab button exists')
+    tasksTab.props.onClick()
+    tree = await render({ api, t })
+    return flattenText(tree)
+  }
+  const autoError = 'AUTO_ERROR_TEXT'
+  const manualError = 'MANUAL_ERROR_TEXT'
+  const texts = await renderTaskTexts([
+    makeTask({ id: 'both', autoMergeError: autoError, autoMergeErrorCode: 'PRTOWER_PR_BEHIND', autoMergeTerminal: true, fixPrMergeError: manualError, fixPrMergeErrorCode: 'PRTOWER_PR_CONFLICT' }),
+    makeTask({ id: 'manual-only', fixPrMergeError: manualError }),
+    makeTask({ id: 'pending-only' }),
+  ])
+  const autoText = texts.find(text => text.includes(autoError))
+  assert.ok(autoText, 'auto-merge error is rendered')
+  assert.ok(autoText.includes(t('tasks.autoMergeTerminalRetryableError').replace('{message}', autoError)))
+  const manualTexts = texts.filter(text => text.includes(manualError))
+  assert.equal(manualTexts.length, 2, 'manual merge error is rendered with and without an auto-merge error on the same task')
+  for (const text of manualTexts) assert.ok(text.startsWith(t('tasks.mergeError').split('{message}')[0]))
+  assert.equal(texts.filter(text => text === t('tasks.autoMergePending')).length, 1, 'pending hint only appears for the task without errors')
+  const offTexts = await renderTaskTexts([makeTask({ id: 'off', autoMergeError: autoError, autoMergeErrorCode: 'PRTOWER_PR_CONFLICT', autoMergeTerminal: true })], { autoMergeFixPr: false })
+  assert.ok(offTexts.includes(t('tasks.autoMergeTerminalRetryableError').replace('{message}', autoError)), 'recoverable terminal error uses the switch-aware retry hint')
+  assert.match(t('tasks.autoMergeTerminalRetryableError'), /开启自动合并时/)
+})
