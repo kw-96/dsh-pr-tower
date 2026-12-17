@@ -333,3 +333,57 @@ test('task list status filters partition tasks and render only cards in the sele
   tree = await render({ api, t })
   assert.deepEqual(findNodes(tree, node => node.props && node.props['data-status-group']).map(group => group.props['data-status-group']), ['active', 'attention', 'done', 'cancelled'], 'clearing filters restores every non-empty group')
 })
+
+test('tasks with unmerged fix PRs are not shown as completed; merge blocked, awaiting merge and conflict repair states are distinct', async () => {
+  const { render, localeDicts } = await bootClientWithHooks()
+  const t = key => localeDicts.zh[key] ?? key
+  const base = {
+    repo: 'kw-96/demo', mergeCommitSha: 'a'.repeat(40), mode: 'review-fix', roundsUsed: 1, maxRounds: 50,
+    handoffCount: 0, maxHandoffs: 2, createdAt: '2026-12-15T12:00:00.000Z', updatedAt: '2026-12-15T12:00:00.000Z',
+    sessionIds: [], currentSessionId: null, summary: '', error: null, workspacePath: '/tmp/repo', worktreePath: '/tmp/wt',
+    fixPrState: 'open', fixPrMergedAt: null, fixPrDraft: false, autoMergeRequestedAt: null, autoMergeError: null,
+    autoMergeErrorCode: null, autoMergeTerminal: false, fixPrMergeError: null, fixPrMergeErrorCode: null,
+  }
+  const tasks = [
+    { ...base, id: 'repairing', number: 1, title: 'REPAIRING_TITLE', status: 'queued', phase: 'queued', pendingKind: 'conflict', conflictRepairCount: 1, maxConflictRepairs: 2, fixPrUrl: 'https://github.com/kw-96/demo/pull/11' },
+    { ...base, id: 'waiting', number: 2, title: 'AWAITING_MERGE_TITLE', status: 'done', phase: 'done', fixPrUrl: 'https://github.com/kw-96/demo/pull/12', autoMergeRequestedAt: '2026-12-17T03:00:00.000Z' },
+    { ...base, id: 'merged', number: 3, title: 'MERGED_TITLE', status: 'done', phase: 'done', fixPrUrl: 'https://github.com/kw-96/demo/pull/13', fixPrState: 'merged', fixPrMergedAt: '2026-12-17T03:01:00.000Z' },
+    { ...base, id: 'blocked', number: 4, title: 'MERGE_BLOCKED_TITLE', status: 'done', phase: 'done', fixPrUrl: 'https://github.com/kw-96/demo/pull/14', autoMergeRequestedAt: '2026-12-17T03:00:00.000Z', autoMergeError: '合并冲突', autoMergeErrorCode: 'PRTOWER_PR_CONFLICT', autoMergeTerminal: true },
+    { ...base, id: 'closed', number: 5, title: 'CLOSED_FIX_TITLE', status: 'done', phase: 'done', fixPrUrl: 'https://github.com/kw-96/demo/pull/15', fixPrState: 'closed' },
+    { ...base, id: 'no-fix', number: 6, title: 'NO_FIX_NEEDED_TITLE', status: 'done', phase: 'done' },
+  ]
+  const snapshot = {
+    settings: { enabled: true, maxRounds: 50, maxHandoffs: 2, maxConflictRepairs: 2, autoMergeFixPr: true },
+    watches: [], tasks, repos: { items: [], fetchedAt: '2026-12-15T12:00:00.000Z', error: null },
+    runtime: { githubAuth: { ready: true }, lastPollAt: '2026-12-15T12:00:00.000Z', polling: false },
+  }
+  const api = { call: async name => name === 'state' ? { ok: true, value: snapshot } : { ok: true, value: [] }, openSession: async () => true }
+  let tree = await render({ api, t })
+  findNodes(tree, node => node.props?.role === 'tab' && flattenText(node).join('').includes(t('tab.tasks')))[0].props.onClick()
+  tree = await render({ api, t })
+  let groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+  assert.deepEqual(groups.map(group => group.props['data-status-group']), ['active', 'pending', 'attention', 'done'], 'unmerged fix PRs are separated from completed tasks')
+  const groupText = bucket => flattenText(groups.find(group => group.props['data-status-group'] === bucket)).join(' ')
+  assert.ok(groupText('active').includes('REPAIRING_TITLE'))
+  assert.ok(groupText('pending').includes('AWAITING_MERGE_TITLE'))
+  assert.ok(groupText('attention').includes('MERGE_BLOCKED_TITLE'))
+  assert.ok(groupText('attention').includes('CLOSED_FIX_TITLE'))
+  assert.ok(groupText('done').includes('MERGED_TITLE'))
+  assert.ok(groupText('done').includes('NO_FIX_NEEDED_TITLE'))
+  assert.equal(groupText('done').includes('AWAITING_MERGE_TITLE'), false, 'done section never contains an unmerged fix PR task')
+  const cardText = title => flattenText(findNodes(tree, node => node.props?.className === 'prt-card' && flattenText(node).join(' ').includes(title))[0]).join(' ')
+  assert.ok(cardText('AWAITING_MERGE_TITLE').includes(t('status.pendingMerge')))
+  assert.ok(cardText('REPAIRING_TITLE').includes(t('tasks.conflictResolving').replace('{attempt}', '1').replace('{max}', '2')))
+  assert.ok(cardText('MERGE_BLOCKED_TITLE').includes(t('status.mergeBlocked')))
+  assert.ok(cardText('CLOSED_FIX_TITLE').includes(t('status.fixPrClosed')))
+  assert.ok(cardText('MERGED_TITLE').includes(t('status.done')))
+  assert.ok(cardText('NO_FIX_NEEDED_TITLE').includes(t('status.done')))
+  const filterButton = filter => findNodes(tree, node => node.type === 'button' && node.props?.onClick && flattenText(node).join('').startsWith(t('tasks.filter.' + filter)))[0]
+  assert.equal(flattenText(filterButton('done')).join(''), t('tasks.filter.done') + '2', 'done count includes only merged or no-fix tasks')
+  assert.equal(flattenText(filterButton('pending')).join(''), t('tasks.filter.pending') + '1')
+  filterButton('pending').props.onClick()
+  tree = await render({ api, t })
+  groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+  assert.deepEqual(groups.map(group => group.props['data-status-group']), ['pending'])
+  assert.ok(flattenText(groups[0]).join(' ').includes('AWAITING_MERGE_TITLE'))
+})

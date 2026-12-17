@@ -7,7 +7,7 @@ import path from 'node:path'
 import { GhClient } from './github.js'
 import { GitClient } from './git.js'
 import { parseAssistantStatus } from './prompt.js'
-import { buildInitialPrompt, buildContinuationPrompt, buildSuccessorPrompt } from './prompt.js'
+import { buildInitialPrompt, buildContinuationPrompt, buildSuccessorPrompt, buildConflictResolutionPrompt } from './prompt.js'
 import { StateStore, validateSettingsPatch } from './store.js'
 import {
   TowerError, clone, errorMessage, newId, normalizeRepo, nowIso, parsePullRequestUrl, repoSlug, safeMessage, truncate,
@@ -155,6 +155,11 @@ function publicTask(task) {
     maxRounds: task.maxRounds || null,
     maxHandoffs: Number.isFinite(task.maxHandoffs) ? task.maxHandoffs : null,
     retryCount: task.retryCount || 0,
+    pendingKind: task.pendingKind || 'initial',
+    conflictRepairCount: task.conflictRepairCount || 0,
+    conflictRepairCode: task.conflictRepairCode || null,
+    conflictRepairReason: task.conflictRepairReason || null,
+    maxConflictRepairs: Number.isFinite(task.maxConflictRepairs) ? task.maxConflictRepairs : null,
     lastStatus: task.lastStatus || null,
     lastSummary: task.lastSummary || '',
     summary: task.summary || '',
@@ -205,6 +210,8 @@ export class PrTowerService {
       mergingTasks: new Set(),
       cleaningTasks: new Set(),
       busyWorkspaces: new Map(),
+      startQueuedSweep: null,
+      startQueuedRequested: false,
       autoMergeSweep: null,
       autoMergeRetryRequested: false,
       autoMergeAbort: new AbortController(),
@@ -340,6 +347,7 @@ export class PrTowerService {
       roundTimeoutMinutes: settings.roundTimeoutMinutes,
       maxRounds: settings.maxRounds,
       maxHandoffs: settings.maxHandoffs,
+      maxConflictRepairs: settings.maxConflictRepairs,
     }
   }
 
@@ -348,7 +356,7 @@ export class PrTowerService {
     const merged = { ...settings, ...(task?.agentPreset !== undefined ? { agentPreset: task.agentPreset } : {}) }
     if (task?.permissionPreset !== undefined) merged.permissionPreset = task.permissionPreset
     merged.reviewPermissionPreset = 'read-only'
-    for (const key of ['provider', 'model', 'reasoningEffort', 'autoApprove', 'roundTimeoutMinutes', 'maxRounds', 'maxHandoffs']) {
+    for (const key of ['provider', 'model', 'reasoningEffort', 'autoApprove', 'roundTimeoutMinutes', 'maxRounds', 'maxHandoffs', 'maxConflictRepairs']) {
       if (task?.[key] !== undefined) merged[key] = task[key]
     }
     return merged
@@ -727,7 +735,7 @@ export class PrTowerService {
     const presetName = settings.agentPreset || 'standard'
     const autoApprove = settings.autoApprove !== false
 
-    const canReuse = !forceNew && (kind === 'initial' || kind === 'retry') && this.sessionMatchesTask(existing, task, settings)
+    const canReuse = !forceNew && (kind === 'initial' || kind === 'retry' || kind === 'conflict') && this.sessionMatchesTask(existing, task, settings)
     if (canReuse) {
       const sessionId = existing.sessionId
       let agent = null
@@ -751,13 +759,22 @@ export class PrTowerService {
         const roundNumber = (Number(existing.roundsUsed) || 0) + 1
         const prompt = kind === 'retry'
           ? buildSuccessorPrompt(task, settings, handoffText, digest, { reason: 'retry', reusedSession: true, round: roundNumber })
-          : buildInitialPrompt(task, settings, {
-              workspacePath: workspace.path,
-              sessionNumber: task.handoffCount + 1,
-              round: roundNumber,
-              reusedSession: true,
-              workspaceSessionSequence: existing.sequence || 1,
-            })
+          : kind === 'conflict'
+            ? buildConflictResolutionPrompt(task, settings, {
+                round: roundNumber,
+                reusedSession: true,
+                errorCode: task.conflictRepairCode || null,
+                errorMessage: task.conflictRepairReason || '',
+                remote: settings.remote || 'origin',
+                baseBranch: task.baseBranch || null,
+              })
+            : buildInitialPrompt(task, settings, {
+                workspacePath: workspace.path,
+                sessionNumber: task.handoffCount + 1,
+                round: roundNumber,
+                reusedSession: true,
+                workspaceSessionSequence: existing.sequence || 1,
+              })
         let applied = false
         try {
           agent.followup(makeUserMessage(prompt))
@@ -776,9 +793,9 @@ export class PrTowerService {
             current.roundsUsed = roundNumber
             current.roundStartedAt = at
             current.roundStartedEventCount = roundStartedEventCount
-            current.phase = 'running'
+            current.phase = kind === 'conflict' ? 'resolving-conflicts' : 'running'
             current.updatedAt = at
-            current.pendingKind = 'initial'
+            current.pendingKind = kind === 'conflict' ? 'conflict' : 'initial'
             current.lastStatus = 'running'
             current.error = null
             record.roundsUsed = roundNumber
@@ -846,7 +863,19 @@ export class PrTowerService {
             reusedSession: false,
             workspaceSessionSequence: sequence,
           })
-        : buildSuccessorPrompt(task, settings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
+        : kind === 'conflict'
+          ? buildConflictResolutionPrompt(task, settings, {
+              round: 1,
+              reusedSession: false,
+              handoff: forceNew === true,
+              handoffText: forceNew === true ? handoffText : null,
+              digest: forceNew === true ? digest : null,
+              errorCode: task.conflictRepairCode || null,
+              errorMessage: task.conflictRepairReason || '',
+              remote: settings.remote || 'origin',
+              baseBranch: task.baseBranch || null,
+            })
+          : buildSuccessorPrompt(task, settings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
       const live = this.store.snapshot().tasks[taskId]
       if (!live || live.status !== 'running') {
         // The task was cancelled while its Session was being created.
@@ -889,9 +918,9 @@ export class PrTowerService {
           current.roundsUsed = 1
           current.roundStartedAt = at
           current.roundStartedEventCount = roundStartedEventCount
-          current.phase = 'running'
+          current.phase = kind === 'conflict' ? 'resolving-conflicts' : 'running'
           current.updatedAt = at
-          current.pendingKind = 'initial'
+          current.pendingKind = kind === 'conflict' ? 'conflict' : 'initial'
           current.lastStatus = 'running'
           current.error = null
         })
@@ -973,8 +1002,28 @@ export class PrTowerService {
     }
   }
 
-  /** Promote queued tasks up to the concurrency limit and launch them. */
-  async startQueued() {
+  /** Serialize scheduler promotions so concurrent tick/conflict/settings triggers cannot over-start a workspace. */
+  startQueued() {
+    if (this.runtime.stopped) return Promise.resolve()
+    if (this.runtime.startQueuedSweep) {
+      this.runtime.startQueuedRequested = true
+      return this.runtime.startQueuedSweep
+    }
+    this.runtime.startQueuedSweep = (async () => {
+      try {
+        do {
+          this.runtime.startQueuedRequested = false
+          await this.startQueuedOnce()
+        } while (this.runtime.startQueuedRequested && !this.runtime.stopped)
+      } finally {
+        this.runtime.startQueuedSweep = null
+      }
+    })()
+    return this.runtime.startQueuedSweep
+  }
+
+  /** One serialized promotion pass: enforce global slots and one running task per workspace. */
+  async startQueuedOnce() {
     const state = this.store.snapshot()
     const settings = state.settings
     if (!settings.enabled) return
@@ -1002,7 +1051,7 @@ export class PrTowerService {
           current.error = null
           current.summary = ''
           current.updatedAt = at
-          return current.pendingKind === 'retry' ? 'retry' : 'initial'
+          return current.pendingKind === 'retry' ? 'retry' : current.pendingKind === 'conflict' ? 'conflict' : 'initial'
         })
       } catch (error) {
         this.warn(`could not promote task ${candidate.id}: ${safeMessage(error)}`)
@@ -1251,10 +1300,22 @@ export class PrTowerService {
       return
     }
     const nextRound = (task.roundsUsed || 0) + 1
-    const prompt = buildContinuationPrompt(task, nextRound, effective, {
-      missingStatus: parsed.status === null,
-      summary: parsed.summary || '',
-    })
+    const prompt = task.pendingKind === 'conflict'
+      ? buildConflictResolutionPrompt(task, effective, {
+          round: nextRound,
+          reusedSession: true,
+          continuation: true,
+          missingStatus: parsed.status === null,
+          summary: parsed.summary || '',
+          errorCode: task.conflictRepairCode || null,
+          errorMessage: task.conflictRepairReason || '',
+          remote: effective.remote || settings.remote || 'origin',
+          baseBranch: task.baseBranch || null,
+        })
+      : buildContinuationPrompt(task, nextRound, effective, {
+          missingStatus: parsed.status === null,
+          summary: parsed.summary || '',
+        })
     try {
       agent.followup(makeUserMessage(prompt))
     } catch (error) {
@@ -1350,6 +1411,7 @@ export class PrTowerService {
     const state = this.store.snapshot()
     const task = state.tasks[taskId]
     if (!task || task.status !== 'running') return
+    const conflictMode = task.pendingKind === 'conflict'
     const settings = state.settings
     const maxHandoffs = task.maxHandoffs ?? settings.maxHandoffs
     if ((task.handoffCount || 0) >= maxHandoffs) {
@@ -1390,7 +1452,7 @@ export class PrTowerService {
     })
     try {
       const created = await this.createSession(taskId, {
-        kind: 'successor',
+        kind: conflictMode ? 'conflict' : 'successor',
         handoffText: recordText,
         digest,
         reason: options.recoveryError ? 'recovery' : 'round-limit',
@@ -1446,6 +1508,8 @@ export class PrTowerService {
     if (!RETRYABLE.has(task.status)) throw new TowerError('只有失败、阻塞或已取消的任务可以重试', 'PRTOWER_NOT_RETRYABLE')
     const at = nowIso(this.now())
     const oldSessionId = task.currentSessionId || null
+    const conflictRetry = task.pendingKind === 'conflict' && Boolean(task.fixPrUrl) && !task.fixPrMergedAt
+      && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
     const releaseWorkspace = this.holdWorkspace(task)
     try {
       await this.store.mutate(draft => {
@@ -1460,7 +1524,7 @@ export class PrTowerService {
         current.roundsUsed = 0
         current.roundStartedAt = null
         current.roundStartedEventCount = 0
-        current.pendingKind = 'retry'
+        current.pendingKind = conflictRetry ? 'conflict' : 'retry'
         current.retryCount = (current.retryCount || 0) + 1
         current.updatedAt = at
       })
@@ -1651,6 +1715,71 @@ export class PrTowerService {
     })
   }
 
+  /**
+   * Turn a confirmed merge conflict / behind-unmergeable block into an automatic agent repair round.
+   * Keeps the same task/worktree/fix branch; the agent integrates the target branch, resolves conflicts,
+   * verifies and pushes, then DONE re-enters the automatic merge sweep.
+   * @param {string} taskId
+   * @param {{ code?: string | null, message?: string | null, auto?: boolean }} [details]
+   */
+  async queueConflictResolution(taskId, { code = null, message = '', auto = false } = {}) {
+    if (this.runtime.stopped) return { queued: false, reason: 'stopped' }
+    if (!RECOVERABLE_AUTO_MERGE_CODES.has(code)) return { queued: false, reason: 'not-conflict' }
+    if (this.runtime.mergingTasks.has(taskId)) return { queued: false, reason: 'merge-in-progress' }
+    const initial = this.store.snapshot()
+    const task = initial.tasks[taskId]
+    if (!task) return { queued: false, reason: 'missing' }
+    const max = Math.max(0, Number(this.effectiveSettings(task, initial.settings).maxConflictRepairs ?? 2))
+    if ((task.conflictRepairCount || 0) >= max) return { queued: false, exhausted: true, max }
+    if (!initial.settings.enabled || (auto && !initial.settings.autoMergeFixPr)) return { queued: false, reason: 'disabled' }
+    let queued = false
+    let attempt = 0
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      const live = draft.settings
+      if (!current || current.status !== 'done' || current.mode === 'review') return
+      if (!current.fixPrUrl || !current.fixBranch || !current.baseBranch || !current.worktreePath) return
+      if (current.fixPrMergedAt || current.fixPrState === 'closed' || current.fixPrState === 'merged') return
+      if (!live.enabled || (auto && !live.autoMergeFixPr)) return
+      const liveMax = Math.max(0, Number(this.effectiveSettings(current, live).maxConflictRepairs ?? 2))
+      if ((current.conflictRepairCount || 0) >= liveMax) return
+      const at = nowIso(this.now())
+      current.conflictRepairCount = (current.conflictRepairCount || 0) + 1
+      attempt = current.conflictRepairCount
+      current.conflictRepairCode = code
+      current.conflictRepairReason = truncate(message || code || '修复 PR 与目标分支存在合并冲突', 800)
+      current.status = 'queued'
+      current.phase = 'queued'
+      current.pendingKind = 'conflict'
+      current.startedAt = at
+      current.finishedAt = null
+      current.error = null
+      current.summary = ''
+      current.lastSummary = ''
+      current.currentSessionId = null
+      current.roundsUsed = 0
+      current.roundStartedAt = null
+      current.roundStartedEventCount = 0
+      current.autoMergeRequestedAt = at
+      current.autoMergeError = null
+      current.autoMergeErrorCode = null
+      current.autoMergeTerminal = false
+      current.autoMergeTerminalHeadSha = null
+      current.fixPrMergeError = null
+      current.fixPrMergeErrorCode = null
+      current.updatedAt = at
+      queued = true
+    })
+    if (!queued) {
+      const latest = this.store.snapshot().tasks[taskId]
+      const exhausted = latest && (latest.conflictRepairCount || 0) >= Math.max(0, Number(this.effectiveSettings(latest, this.store.snapshot().settings).maxConflictRepairs ?? 2))
+      return { queued: false, exhausted, max }
+    }
+    this.info(`queued automatic conflict resolution for task ${taskId} (attempt ${attempt}/${max})`)
+    void this.startQueued().catch(error => this.warn(`start conflict resolution for task ${taskId} failed: ${safeMessage(error)}`))
+    return { queued: true, attempt, max }
+  }
+
   /** Record an authoritative open/closed state reported by GitHub for a task's fix PR. */
   async recordFixPrState(taskId, state, pr) {
     await this.store.mutate(draft => {
@@ -1786,7 +1915,19 @@ export class PrTowerService {
     const initial = this.store.snapshot()
     if (this.runtime.stopped || !initial.settings.enabled || !initial.settings.autoMergeFixPr) return { attempted: 0, merged: 0 }
     this.syncCliCommands(initial.settings)
-    const candidates = Object.values(initial.tasks).filter(task => task.status === 'done' && task.fixPrUrl
+    // Older versions (and tasks before this feature) may already be sitting in a terminal
+    // conflict/behind state. Wake one automatic repair round when budget remains.
+    for (const task of Object.values(initial.tasks)) {
+      if (task.status !== 'done' || !task.fixPrUrl || task.fixPrMergedAt || task.fixPrState === 'closed' || task.fixPrState === 'merged') continue
+      if (!task.autoMergeRequestedAt || task.autoMergeTerminal !== true || !RECOVERABLE_AUTO_MERGE_CODES.has(task.autoMergeErrorCode)) continue
+      await this.queueConflictResolution(task.id, {
+        code: task.autoMergeErrorCode,
+        message: task.autoMergeError || '修复 PR 与目标分支存在合并冲突，无法合并。',
+        auto: true,
+      })
+    }
+    const afterConflictQueue = this.store.snapshot()
+    const candidates = Object.values(afterConflictQueue.tasks).filter(task => task.status === 'done' && task.fixPrUrl
       && task.autoMergeRequestedAt && !task.fixPrMergedAt
       && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
       && task.autoMergeTerminal !== true
@@ -1815,6 +1956,13 @@ export class PrTowerService {
           continue
         }
         const message = safeMessage(error, 800)
+        if (RECOVERABLE_AUTO_MERGE_CODES.has(error?.code)) {
+          const queued = await this.queueConflictResolution(task.id, { code: error.code, message, auto: true })
+          if (queued.queued) {
+            this.info(`auto merge conflict for task ${task.id} queued automatic conflict resolution (attempt ${queued.attempt}/${queued.max})`)
+            continue
+          }
+        }
         const terminal = typeof error?.code === 'string' && AUTO_MERGE_TERMINAL_CODES.has(error.code)
         const latest = this.store.snapshot().tasks[task.id]
         if (latest && !latest.fixPrMergedAt && latest.fixPrState !== 'closed') {
