@@ -13,6 +13,7 @@ test('default settings include the 50-round handoff contract and safe loop guard
   assert.equal(DEFAULT_SETTINGS.mode, 'review-fix')
   assert.equal(DEFAULT_SETTINGS.reviewPermissionPreset, 'read-only')
   assert.equal(DEFAULT_SETTINGS.autoMergeFixPr, false)
+  assert.equal(DEFAULT_SETTINGS.cleanupIgnoredArtifacts, false)
   assert.equal(DEFAULT_SETTINGS.fixBranchPrefix, 'pr-tower/fix-')
   assert.equal(DEFAULT_SETTINGS.skipLabel, 'pr-tower:skip')
   assert.ok(DEFAULT_SETTINGS.pollIntervalSeconds >= 10)
@@ -23,7 +24,7 @@ test('validateSettingsPatch accepts valid patches and rejects invalid values', (
   const next = validateSettingsPatch(base, {
     mode: 'review', maxRounds: 80, maxHandoffs: 0, pollIntervalSeconds: 30,
     provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high',
-    enabled: false, autoApprove: false, autoMergeFixPr: true,
+  enabled: false, autoApprove: false, autoMergeFixPr: true, cleanupIgnoredArtifacts: true,
   })
   assert.equal(next.mode, 'review')
   assert.equal(next.maxRounds, 80)
@@ -32,12 +33,13 @@ test('validateSettingsPatch accepts valid patches and rejects invalid values', (
   assert.equal(next.enabled, false)
   assert.equal(next.autoApprove, false)
   assert.equal(next.autoMergeFixPr, true)
+  assert.equal(next.cleanupIgnoredArtifacts, true)
   for (const patch of [
     { mode: 'bad' }, { maxRounds: 0 }, { maxRounds: 201 }, { maxHandoffs: -1 }, { pollIntervalSeconds: 5 },
     { maxConcurrentTasks: 9 }, { provider: 'p' }, { reasoningEffort: 'high' }, { unknownKey: true },
     { fixBranchPrefix: '../evil' }, { ghCommand: '  ' }, { maxRounds: 1.5 },
     { reviewPermissionPreset: 'danger-full-access' }, { reviewPermissionPreset: 'workspace-write' },
-    { autoMergeFixPr: 'true' }, { autoMergeFixPr: 1 },
+  { autoMergeFixPr: 'true' }, { autoMergeFixPr: 1 }, { cleanupIgnoredArtifacts: 'true' }, { cleanupIgnoredArtifacts: 1 },
   ]) {
     assert.throws(() => validateSettingsPatch(base, patch), /PRTOWER|必须|未知|不能为空|只能|未指定|强制/, JSON.stringify(patch))
   }

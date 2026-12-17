@@ -129,6 +129,10 @@ function publicTask(task) {
     workspaceId: task.workspaceId,
     workspacePath: task.workspacePath,
     worktreePath: task.worktreePath,
+    cleanupState: task.cleanupState || null,
+    cleanupAt: task.cleanupAt || null,
+    cleanupReason: task.cleanupReason || null,
+    cleanupCode: task.cleanupCode || null,
     fixBranch: task.fixBranch,
     fixPrUrl: task.fixPrUrl || null,
     fixPrMergedAt: task.fixPrMergedAt || null,
@@ -199,10 +203,13 @@ export class PrTowerService {
       handles: new Map(),
       handleOwners: new Map(),
       mergingTasks: new Set(),
+      cleaningTasks: new Set(),
       busyWorkspaces: new Map(),
       autoMergeSweep: null,
       autoMergeRetryRequested: false,
       autoMergeAbort: new AbortController(),
+      cleanupSweep: null,
+      cleanupRequested: false,
     }
     this.ready = null
   }
@@ -259,6 +266,13 @@ export class PrTowerService {
         await this.runtime.autoMergeSweep
       } catch (error) {
         this.warn(`auto merge sweep stopped with an error: ${safeMessage(error)}`)
+      }
+    }
+    if (this.runtime.cleanupSweep) {
+      try {
+        await this.runtime.cleanupSweep
+      } catch (error) {
+        this.warn(`cleanup sweep stopped with an error: ${safeMessage(error)}`)
       }
     }
     for (const sessionId of [...this.runtime.handles.keys()]) await this.disposeAgent(sessionId)
@@ -440,6 +454,7 @@ export class PrTowerService {
       // Fix PRs are created outside the watcher; refresh their real GitHub state so closed/merged
       // PRs never keep showing a misleading merge button in the task list.
       await this.syncFixPrStates()
+      this.requestCleanup()
       this.requestAutoMerge({ retryFailed: true })
       const firstError = summary.errors.length ? `${summary.errors.length} 个仓库轮询失败：${summary.errors[0].message}` : null
       await this.recordPollFinished(firstError)
@@ -1476,7 +1491,112 @@ export class PrTowerService {
       current.autoMergeTerminalHeadSha = null
       current.updatedAt = at
     })
+    this.requestCleanup()
     return at
+  }
+
+  /** Remove a merged task's isolated worktree and branches, or persist why it was kept. */
+  async cleanupMergedTask(taskId) {
+    if (this.runtime.cleaningTasks.has(taskId)) return { taskId, cleaned: false, busy: true }
+    this.runtime.cleaningTasks.add(taskId)
+    try {
+      return await this.cleanupMergedTaskInternal(taskId)
+    } finally {
+      this.runtime.cleaningTasks.delete(taskId)
+    }
+  }
+
+  async cleanupMergedTaskInternal(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task) return null
+    if (!(task.fixPrMergedAt || task.fixPrState === 'merged')) return null
+    if (task.status !== 'done' || task.mode === 'review' || !task.fixBranch || !task.worktreePath) return null
+    if (task.cleanupState === 'done') return { taskId, cleaned: true, alreadyDone: true, cleanupState: 'done', cleanupReason: null }
+    const mark = async (cleanupState, reason, code = null) => {
+      const at = nowIso(this.now())
+      const cleanupReason = reason ? truncate(reason, 800) : null
+      await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current) return
+        current.cleanupState = cleanupState
+        current.cleanupAt = cleanupState === 'done' ? at : null
+        current.cleanupReason = cleanupReason
+        current.cleanupCode = cleanupState === 'done' ? null : code
+        current.cleanupCheckedAt = at
+      })
+      return { taskId, cleaned: cleanupState === 'done', cleanupState, cleanupReason, code }
+    }
+    const root = typeof task.gitRoot === 'string' && task.gitRoot ? task.gitRoot : task.workspacePath
+    const target = path.resolve(task.worktreePath)
+    const relative = path.relative(path.resolve(this.worktreeRoot), target)
+    if (!root || relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return mark('skipped', '隔离工作区路径不在 PR 防护塔管理目录内，已保留', 'unsafe-path')
+    }
+    let result
+    try {
+      result = await this.git.cleanupMergedWorktree({
+        root,
+        worktreePath: target,
+        branch: task.fixBranch,
+        expectedHead: task.fixPrHeadSha || null,
+        baseBranch: task.baseBranch || null,
+        remote: state.settings.remote || 'origin',
+        includeIgnored: state.settings.cleanupIgnoredArtifacts === true,
+      })
+    } catch (error) {
+      const reason = truncate(safeMessage(error, 900), 800)
+      this.warn(`cleanup merged task ${taskId} failed: ${reason}`)
+      return mark('error', reason, 'transient-error')
+    }
+    if (result && result.cleaned) {
+      const done = await mark('done', null)
+      this.info(`cleaned merged task ${taskId}: worktree=${result.removedWorktree === true} local=${result.deletedLocalBranch === true} remote=${result.deletedRemoteBranch === true}`)
+      return { ...result, ...done }
+    }
+    return mark('skipped', result && typeof result.skipped === 'string' ? result.skipped : '无法确认可以安全清理，已保留', result && typeof result.code === 'string' ? result.code : 'unsafe')
+  }
+
+  /** Wake the background cleanup worker without blocking polling or merge API responses. */
+  requestCleanup() {
+    if (this.runtime.stopped) return
+    this.runtime.cleanupRequested = true
+    void this.kickCleanup().catch(error => this.warn(`cleanup sweep failed: ${safeMessage(error)}`))
+  }
+
+  /** Single-flight background cleanup sweep; follow-up requests run one extra pass. */
+  kickCleanup() {
+    if (this.runtime.stopped) return Promise.resolve()
+    if (!this.runtime.cleanupSweep) {
+      this.runtime.cleanupSweep = (async () => {
+        try {
+          do {
+            this.runtime.cleanupRequested = false
+            await this.cleanupMergedTasks()
+          } while (this.runtime.cleanupRequested && !this.runtime.stopped)
+        } finally {
+          this.runtime.cleanupSweep = null
+        }
+      })()
+    }
+    return this.runtime.cleanupSweep
+  }
+
+  /** Clean merged tasks that predate automatic cleanup or failed transiently, retrying safely on later polls. */
+  async cleanupMergedTasks() {
+    const state = this.store.snapshot()
+    const includeIgnored = state.settings.cleanupIgnoredArtifacts === true
+    const candidates = Object.values(state.tasks).filter(task =>
+      (task.fixPrMergedAt || task.fixPrState === 'merged') && task.status === 'done'
+      && task.mode !== 'review' && task.fixBranch && task.worktreePath
+      && (task.cleanupState !== 'done' && task.cleanupState !== 'skipped'
+        || (includeIgnored && task.cleanupState === 'skipped' && task.cleanupCode === 'ignored-files')))
+    for (const task of candidates) {
+      const latest = this.store.snapshot().tasks[task.id]
+      if (!latest || latest.cleanupState === 'done') continue
+      if (latest.cleanupState === 'skipped' && !(includeIgnored && latest.cleanupCode === 'ignored-files')) continue
+      await this.cleanupMergedTask(task.id)
+    }
   }
 
   /** Persist the last manual merge failure on the task so the card can explain what blocked it. */
@@ -2123,6 +2243,7 @@ export class PrTowerService {
     }
     if (next.enabled) this.requestPollIfActive()
     if (activatingAutoMerge) this.requestAutoMerge({ retryFailed: true })
+    if (next.enabled && next.cleanupIgnoredArtifacts && !current.cleanupIgnoredArtifacts) this.requestCleanup()
     return next
   }
 

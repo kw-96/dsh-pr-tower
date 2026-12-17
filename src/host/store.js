@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reviewPermissionPreset: 'read-only',
   autoApprove: true,
   autoMergeFixPr: false,
+  cleanupIgnoredArtifacts: false,
   maxRounds: 50,
   maxHandoffs: 2,
   maxConcurrentTasks: 1,
@@ -73,7 +74,7 @@ function applySettingPatch(settings, patch) {
     if (!(key in DEFAULT_SETTINGS)) throw new TowerError(`未知设置项：${key}`, 'PRTOWER_INVALID_SETTINGS')
   }
   const next = { ...settings }
-  for (const key of ['enabled', 'autoApprove', 'autoMergeFixPr']) {
+  for (const key of ['enabled', 'autoApprove', 'autoMergeFixPr', 'cleanupIgnoredArtifacts']) {
     if (patch[key] !== undefined) {
       if (typeof patch[key] !== 'boolean') throw new TowerError(`${key} 必须是布尔值`, 'PRTOWER_INVALID_SETTINGS')
       next[key] = patch[key]

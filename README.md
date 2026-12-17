@@ -4,7 +4,7 @@
 
 **PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的**共享防护塔会话**中发起任务（同一工作区复用一个 DSH 会话处理多个 PR，每个 PR 仍使用独立的隔离 Git worktree 与任务分支），由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；共享会话累计达到 50 轮仍未完成当前任务时，自动新建下一个会话并携带交接摘要继续。
 
-> 当前版本：**0.2.1**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
+> 当前版本：**0.2.2**，面向 **DSH 0.3.0-rc.2**。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
 
 ![PR Tower icon](icon.svg)
 
@@ -20,6 +20,7 @@
 - **自动合并修复 PR（可选开关）**：设置中的 `autoMergeFixPr` 默认关闭。开启后，任务以 DONE 完成并报告修复 PR 时，Host 在后台自动执行与手动按钮相同的合并流程：Draft 先标 Ready 后会重新读取可合并状态，再锁定刚检查的 head 合并，仍尊重分支保护与必需检查。自动路径额外校验 PR 必须来自任务仓库本身（拒绝 fork）、源分支等于任务修复分支、目标分支等于任务目标分支；仅对开启期间完成的审查并修复任务生效，历史已完成任务和仅审查任务不会自动合并。合并冲突（`dirty`）以及 GitHub 判定为不可合并的落后分支（`behind` 且 `mergeable=false`，或 `gh pr merge` 因分支未保持最新被拒绝）会作为确定性失败停止自动重试并在卡片给出处理提示；修复 PR 的 head 更新（例如解决冲突后推送新提交或更新分支）、可合并状态恢复为 `clean`/`unstable` 或重新开启开关后会自动恢复尝试；若 GitHub 仍报告 `mergeable=true`，落后分支会照常尝试合并，由仓库的分支保护规则裁决。被分支保护阻塞（`blocked`）或状态未决（`unknown`）按轮询重试；合并命令期间 head 变化会基于新提交重试；分支/仓库归属不符、PR 不存在等确定性错误停止自动重试，仍可手动处理。后台合并不阻塞轮询、任务推进与排队任务启动。
 - **修复 PR 状态自动同步**：每次轮询会用修复 PR 的真实状态更新任务（open / Draft / closed / merged）。已关闭的 PR 只显示“修复 PR（已关闭）”链接，不再出现“合并修复 PR”按钮；在 GitHub 上被合并的修复 PR 会自动补记合并时间并隐藏按钮。合并接口发现 PR 已关闭时也会立即回写状态，错误提示后按钮自动消失。
 - **50 轮接力**：共享会话累计达到 `maxRounds`（默认 50）轮且当前任务仍未完成时，解析交接摘要并为该工作区新建下一个会话继续当前任务；接力次数上限可配置（默认 2 次），超过则任务转入“需人工”。若第 50 轮已完成，则下一个新任务自动使用新会话、轮次从 1 开始。
+- **合并后自动清理**：修复 PR 被合并后（手动合并、自动合并或轮询发现外部已合并），插件在后台单飞 worker 中清理该任务对应的隔离 worktree、本地 `pr-tower/fix-…` 分支与远端分支，不阻塞轮询与合并响应；历史遗留的已合并任务也会在后续轮询中自动补清理。只有确认 worktree 没有任何未提交/未跟踪改动、工作区/本地分支/远端分支的 HEAD 与已合入 PR 的 head 一致时才删除；**被 `.gitignore` 忽略的文件（如 `.env`、本地笔记、`node_modules`、构建产物）默认会保留整个 worktree 并在任务卡片显示原因**，如需同时释放这部分空间可在设置中显式开启 `cleanupIgnoredArtifacts`（默认关闭）。HEAD 不一致、缺少合并证明时保留工作区；网络/读取等瞬时错误会记录为可重试错误并在后续轮询继续尝试。未合并、已关闭、失败或未完成的任务不会自动清理。
 - **自循环防护**：自动跳过由 PR Tower 自己创建的修复分支（默认前缀 `pr-tower/fix-`）、标题以 `[PR Tower]` 开头的 PR、带跳过标签的 PR，防止修复 PR 再次触发审查形成无限循环。
 - **可观测面板**：侧栏“PR 防护塔”入口；监控、任务、设置三个页签；显示轮询状态、GitHub CLI 就绪状态、每个任务的共享会话累计轮次、接力次数、结果摘要、修复 PR、会话链接；可取消、重试、立即轮询；可在页面里编辑全部配置。
 - **任务分组筛选与搜索**：任务页签将列表按真实状态分为“进行中 / 需处理 / 已完成 / 已取消”四个带计数的分组（进行中 = queued/running；需处理 = blocked/error；已完成 = done；已取消 = cancelled），同时提供“全部 / 进行中 / 需处理 / 已完成 / 已取消”计数筛选和关键词搜索（PR 编号、标题、仓库、摘要等）；分组标题与卡片数量严格对应，筛选只显示对应分组，无匹配结果时给出空状态与一键清除筛选。时间使用相对显示并在悬停时给出完整时间，长路径省略中间部分并保留完整路径提示。
@@ -46,8 +47,8 @@
 ### 方式二：从 DSH 插件市场或 GitHub 安装
 
 - **DSH 插件市场（dshmarket）**：安装 `dshmarket` 后，在市场的“发现”中搜索 **PR 防护塔** 或 `dsh-pr-tower`，按卡片提示安装。
-- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.2.1`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.2.1`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
-- **预构建包**：从 [GitHub Release v0.2.1](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.2.1/dsh-pr-tower-0.2.1.tgz) 下载 `dsh-pr-tower-0.2.1.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
+- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.2.2`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.2.2`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
+- **预构建包**：从 [GitHub Release v0.2.2](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.2.2/dsh-pr-tower-0.2.2.tgz) 下载 `dsh-pr-tower-0.2.2.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
 - **GitHub 源码**：仓库地址为 `https://github.com/kw-96/dsh-pr-tower`，可用 `dsh plugin --profile <profile> add github:kw-96/dsh-pr-tower` 安装（本插件零 npm 依赖、无需构建）。
 
 > **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
@@ -89,6 +90,7 @@
 | `reviewPermissionPreset` | `read-only` | 固定为 `read-only`，其他值会被设置校验拒绝；仅审查模式不可放宽写权限。 |
 | `autoApprove` | `true` | 自动把会话内工具审批设为 `never`，避免后台会话卡在询问上。 |
 | `autoMergeFixPr` | `false` | 自动合并修复 PR 的开关。开启后，任务完成并报告修复 PR 时自动把 Draft 标为 Ready、重新检查可合并状态并合并刚检查的 head；仅对开启后完成、且修复 PR 属于本任务仓库/分支/目标分支的任务生效，仍尊重分支保护与必需检查。冲突、GitHub 判定不可合并的落后分支、归属不符、PR 不存在等确定性失败停止自动重试并提示处理（冲突/落后在修复 PR head 更新、可合并状态恢复或重新开启开关后恢复尝试）；`mergeable=true` 的落后分支仍交由 GitHub 裁决；被分支保护阻塞或状态未决时按轮询重试。 |
+| `cleanupIgnoredArtifacts` | `false` | 合并后自动清理 worktree 时是否同时删除被 `.gitignore` 忽略的文件/目录（如 `node_modules`、构建产物，也可能包含 `.env`、本地笔记等）。默认 `false`：检测到任何 ignored 文件就保留整个 worktree 并显示原因；显式开启后才会连同 worktree 一并删除这些 ignored 文件，并重新尝试清理此前因 ignored 文件而保留的已合并任务。 |
 | `maxRounds` | `50` | 工作区共享会话的累计轮次上限；同一工作区的多个 PR 任务共用该计数，达到上限时新建下一个共享会话。若第 50 轮当前任务未完成则交接继续；若已完成则下一个任务使用新会话。修改后因与现有会话预算不一致，后续任务会新建会话。 |
 | `maxHandoffs` | `2` | 每个任务因共享会话到达轮次上限而创建的接力会话数上限（默认最多 2 次交接、共 3 个会话）；超过则任务转入“需人工”。 |
 | `maxConcurrentTasks` | `1` | 全局最大并发运行任务数（1–5）；同一工作区的任务始终串行复用同一个共享会话，不同工作区可并行。 |
@@ -168,7 +170,7 @@ PR_TOWER_FIX_PR: https://github.com/owner/repo/pull/123   # 创建修复 PR 时�
 - **共享会话的隔离限制**：每个 PR 仍有独立 worktree、分支与权限策略，但同一工作区共享同一个 DSH 会话的对话历史；一次共享会话最多累计 `maxRounds` 轮（跨多个 PR 任务累计）。同一工作区的任务必须串行（即使 `maxConcurrentTasks` 大于 1），不同工作区的任务可并行。修改 Agent 预设、模型/推理强度、自动同意或轮次上限后，后续任务会使用新会话；权限模式变化会在同一会话中重新应用。
 - 0.1.7 新增持久化设置 `settings.autoMergeFixPr`；0.1.6 不认识该键，若在 0.1.7 保存过设置后回退到 0.1.6，旧版会把整个 `settings` 重置为默认值。降级前请备份 `state.json` 并手动移除该键，或恢复旧版备份。0.1.7 起 `normalizeState` 会忽略未来版本的未知设置键，避免单个新字段导致整组设置丢失。
 - GitHub Search API 单次查询最多 5 页（500 条命中）；对每周合入数百 PR 的超大仓库，需缩短轮询间隔或按分支拆分监控。
-- 使用独立 git worktree；如果目标仓库已经在同一路径/分支存在同名 worktree，会复用已有目录（重试场景），但不会自动清理失败任务留下的 worktree 或分支（会保留供检查）。
+- 使用独立 git worktree；如果目标仓库已经在同一路径/分支存在同名 worktree，会复用已有目录（重试场景）。已合并修复 PR 的 worktree 与本地/远端 `pr-tower/fix-…` 分支会在安全校验通过后由后台 worker 自动清理；默认只要发现任何被 `.gitignore` 忽略的文件就保留整个 worktree（可显式开启 `cleanupIgnoredArtifacts` 同时删除，开启前请确认 ignored 文件中没有需要保留的 `.env`、本地笔记或未提交内容）。失败、阻塞、取消、已关闭或未完成任务留下的 worktree/分支会保留供检查。清理不处理用户自己的工作区、其他分支或目标分支。
 - 契约依赖 DSH 0.3.0-rc.2 的服务形态；升级 DSH 后请先在有代表性的测试实例验证再使用。
 - 没有在多个 GitHub 账号/Enterprise host 间切换的专门 UI；`gh` 当前 active 账号即插件使用的账号。
 
