@@ -243,13 +243,26 @@ test('task list status filters partition tasks and render only cards in the sele
     done: ['DONE_ONLY'],
     cancelled: ['CANCELLED_ONLY'],
   }
+  const expectedCounts = { active: 2, attention: 2, done: 1, cancelled: 1 }
   const allTitles = [...Object.values(expected).flat()]
+  const groupHead = group => findNodes(group, node => node.props?.className === 'prt-taskGroupHead')[0]
+  const groupBadge = group => findNodes(groupHead(group), node => node.props?.className === 'prt-count')[0]
   let groups = findNodes(tree, node => node.props && node.props['data-status-group'])
   assert.deepEqual(groups.map(group => group.props['data-status-group']), ['active', 'attention', 'done', 'cancelled'], 'all view renders one section per non-empty status group')
   for (const group of groups) {
     const bucket = group.props['data-status-group']
     const groupText = flattenText(group).join(' ')
-    assert.ok(groupText.includes(t('tasks.filter.' + bucket)), `section heading for ${bucket}`)
+    const heading = findNodes(groupHead(group), node => node.props?.role === 'heading')[0]
+    assert.ok(heading, `${bucket} section has a heading`)
+    assert.equal(heading.props['aria-level'], '2', `${bucket} heading is directly below the panel h1`)
+    assert.equal(flattenText(heading).join(''), t('tasks.filter.' + bucket), `section heading for ${bucket}`)
+    assert.equal(flattenText(groupBadge(group)).join(''), String(expectedCounts[bucket]), `${bucket} header count matches rendered cards`)
+    let lastIndex = -1
+    for (const title of expected[bucket]) {
+      const index = groupText.indexOf(title)
+      assert.ok(index > lastIndex, `${bucket} keeps snapshot order for ${title}`)
+      lastIndex = index
+    }
     for (const title of allTitles) {
       assert.equal(groupText.includes(title), expected[bucket].includes(title), `${bucket} section contains only ${bucket} tasks`)
     }
@@ -267,8 +280,28 @@ test('task list status filters partition tasks and render only cards in the sele
     assert.equal(filterButton(filter).props['aria-pressed'], 'true', `${filter} chip is active`)
     groups = findNodes(tree, node => node.props && node.props['data-status-group'])
     assert.deepEqual(groups.map(group => group.props['data-status-group']), [filter], `${filter} filter shows only its section`)
+    assert.equal(flattenText(groupBadge(groups[0])).join(''), String(visible.length), `${filter} filter group count matches visible cards`)
     for (const title of allTitles) {
       assert.equal(text().includes(title), visible.includes(title), `${filter} filter visibility for ${title}`)
     }
   }
+  filterButton('all').props.onClick()
+  tree = await render({ api, t })
+  const searchInput = () => findNodes(tree, node => node.type === 'input' && node.props?.type === 'search')[0]
+  searchInput().props.onChange({ target: { value: 'BLOCKED' } })
+  tree = await render({ api, t })
+  groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+  assert.deepEqual(groups.map(group => group.props['data-status-group']), ['attention'], 'search only renders groups with matches')
+  assert.equal(flattenText(groupBadge(groups[0])).join(''), '1', 'group header count follows search matches rather than totals')
+  const searchVisible = ['ATTENTION_BLOCKED']
+  for (const title of allTitles) {
+    assert.equal(text().includes(title), searchVisible.includes(title), `search visibility for ${title}`)
+  }
+  searchInput().props.onChange({ target: { value: 'NO_SUCH_TASK' } })
+  tree = await render({ api, t })
+  assert.equal(findNodes(tree, node => node.props && node.props['data-status-group']).length, 0, 'search without matches renders no groups')
+  assert.ok(text().includes(t('tasks.noMatch')), 'search without matches shows the empty state')
+  findNodes(tree, node => node.type === 'button' && flattenText(node).join('') === t('tasks.clearFilters'))[0].props.onClick()
+  tree = await render({ api, t })
+  assert.deepEqual(findNodes(tree, node => node.props && node.props['data-status-group']).map(group => group.props['data-status-group']), ['active', 'attention', 'done', 'cancelled'], 'clearing filters restores every non-empty group')
 })

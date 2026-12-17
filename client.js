@@ -1189,7 +1189,7 @@ window.__ModuleLoader__.load({
             : h('div', { className: 'prt-taskGroups' },
               groups.map(group => h('div', { key: group.bucket, className: 'prt-taskGroup', 'data-status-group': group.bucket },
                 h('div', { className: 'prt-taskGroupHead' },
-                  h('div', { className: 'prt-taskGroupTitle', role: 'heading', 'aria-level': '3' }, t('tasks.filter.' + group.bucket)),
+                  h('div', { className: 'prt-taskGroupTitle', role: 'heading', 'aria-level': '2' }, t('tasks.filter.' + group.bucket)),
                   h('span', { className: 'prt-count' }, String(group.items.length))),
                 h('div', { className: 'prt-taskGroupList' }, group.items.map(publicTaskCard))))))
       }
