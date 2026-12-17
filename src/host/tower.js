@@ -1528,11 +1528,14 @@ export class PrTowerService {
       return { taskId, cleaned: cleanupState === 'done', cleanupState, cleanupReason, code }
     }
     const root = typeof task.gitRoot === 'string' && task.gitRoot ? task.gitRoot : task.workspacePath
-    const target = path.resolve(task.worktreePath)
-    const relative = path.relative(path.resolve(this.worktreeRoot), target)
-    if (!root || relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    if (!root) {
       return mark('skipped', '隔离工作区路径不在 PR 防护塔管理目录内，已保留', 'unsafe-path')
     }
+    const managed = await this.resolveManagedWorktreePath(task.worktreePath)
+    if (!managed.ok) {
+      return mark(managed.transient ? 'error' : 'skipped', managed.reason, managed.transient ? 'transient-error' : 'unsafe-path')
+    }
+    const target = managed.path
     let result
     try {
       result = await this.git.cleanupMergedWorktree({
@@ -1555,6 +1558,42 @@ export class PrTowerService {
       return { ...result, ...done }
     }
     return mark('skipped', result && typeof result.skipped === 'string' ? result.skipped : '无法确认可以安全清理，已保留', result && typeof result.code === 'string' ? result.code : 'unsafe')
+  }
+
+  /**
+   * Confirm a task's worktree path is still a real directory inside the plugin's managed root.
+   * Lexical prefix checks alone are not enough: Git resolves symbolic links/junctions to the
+   * registered worktree path, so a link inside the root could delete an unrelated worktree.
+   */
+  async resolveManagedWorktreePath(worktreePath) {
+    const root = path.resolve(this.worktreeRoot)
+    const target = path.resolve(worktreePath)
+    const relative = path.relative(root, target)
+    if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return { ok: false, reason: '隔离工作区路径不在 PR 防护塔管理目录内，已保留' }
+    }
+    let stat
+    try {
+      stat = await fs.lstat(target)
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return { ok: true, path: target }
+      return { ok: false, transient: true, reason: `无法确认隔离工作区路径，已保留待重试：${safeMessage(error, 200)}` }
+    }
+    if (stat.isSymbolicLink()) return { ok: false, reason: '隔离工作区路径是符号链接，已保留' }
+    let realRoot
+    let realTarget
+    try {
+      [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(target)])
+    } catch (error) {
+      return { ok: false, transient: true, reason: `无法确认隔离工作区真实路径，已保留待重试：${safeMessage(error, 200)}` }
+    }
+    const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+    const expected = path.join(realRoot, relative)
+    const normalize = value => (caseInsensitive ? value.toLowerCase() : value)
+    if (normalize(expected) !== normalize(realTarget)) {
+      return { ok: false, reason: '隔离工作区路径解析后不在 PR 防护塔管理目录内，已保留' }
+    }
+    return { ok: true, path: realTarget }
   }
 
   /** Wake the background cleanup worker without blocking polling or merge API responses. */
