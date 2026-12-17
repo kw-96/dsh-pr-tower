@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   cleanupIgnoredArtifacts: false,
   maxRounds: 50,
   maxHandoffs: 2,
+  maxConflictRepairs: 2,
   maxConcurrentTasks: 1,
   roundTimeoutMinutes: 30,
   ghCommand: 'gh',
@@ -36,6 +37,7 @@ const INTEGER_BOUNDS = {
   pollIntervalSeconds: [10, 3600],
   maxRounds: [1, 200],
   maxHandoffs: [0, 10],
+  maxConflictRepairs: [0, 10],
   maxConcurrentTasks: [1, 5],
   roundTimeoutMinutes: [1, 240],
 }
@@ -185,7 +187,7 @@ export function normalizeState(raw) {
         roundsUsed: Number.isFinite(task.roundsUsed) ? task.roundsUsed : 0,
         handoffCount: Number.isFinite(task.handoffCount) ? task.handoffCount : 0,
         retryCount: Number.isFinite(task.retryCount) ? task.retryCount : 0,
-        pendingKind: task.pendingKind === 'retry' ? 'retry' : 'initial',
+        pendingKind: task.pendingKind === 'retry' ? 'retry' : task.pendingKind === 'conflict' ? 'conflict' : 'initial',
         // A task marked running in a previous Host process has no live driver here; resume it on the next tick.
       }
     }

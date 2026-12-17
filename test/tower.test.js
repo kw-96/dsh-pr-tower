@@ -1516,14 +1516,15 @@ test('manual merge reports behind, blocked, unknown, and still-draft states with
   }
 })
 
-test('auto merge stops on a conflicted fix PR and resumes automatically once the PR head changes', async () => {
+test('auto merge conflict queues an automatic agent repair in the shared Session and merges after DONE', async () => {
   const { env, service } = await setup()
   try {
-    await service.saveSettings({ autoMergeFixPr: true })
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 2 })
     await addWatch(service, env)
     addPr(env, { number: 310, mergeCommitSha: 'a'.repeat(40) })
     await service.pollAll()
     const task = await startTask(service, env)
+    const sessionId = task.currentSessionId
     env.gh.setPull('kw-96/demo', {
       number: 311, title: '[PR Tower] fix 310', headBranch: task.fixBranch, baseBranch: 'main',
       merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
@@ -1532,41 +1533,55 @@ test('auto merge stops on a conflicted fix PR and resumes automatically once the
     emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/311')
     await service.reconcileAll()
     await service.kickAutoMerge()
-    let current = service.store.snapshot().tasks[task.id]
-    assert.equal(current.status, 'done')
-    assert.equal(current.fixPrMergedAt, null)
-    assert.equal(current.fixPrMergeError, null)
-    assert.equal(current.autoMergeAttempts, 1)
-    assert.equal(current.autoMergeTerminal, true)
-    assert.equal(current.autoMergeTerminalHeadSha, 'd'.repeat(40))
-    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_CONFLICT')
-    assert.match(current.autoMergeError, /合并冲突/)
-    assert.equal(current.fixPrState, 'open')
+
+    const repairing = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'automatic conflict repair to start')
+    await waitFor(() => !service.runtime.activeStarts.has(repairing.id), 2000, 'conflict repair start to settle')
+    assert.equal(repairing.conflictRepairCount, 1)
+    assert.equal(repairing.pendingKind, 'conflict')
+    assert.equal(repairing.currentSessionId, sessionId, 'conflict repair reuses the workspace shared Session')
+    assert.equal(repairing.roundsUsed, 2, 'conflict repair consumes the next shared-session round')
+    assert.equal(repairing.fixPrMergedAt, null)
+    assert.equal(repairing.autoMergeAttempts, 1)
+    assert.equal(repairing.autoMergeTerminal, false)
+    assert.equal(repairing.autoMergeError, null)
+    assert.equal(repairing.fixPrState, 'open')
     assert.equal(env.gh.calls.some(([name]) => name === 'ready' || name === 'merge'), false)
+    const repairAgent = env.agents.get(sessionId)
+    assert.ok(repairAgent)
+    const conflictPrompt = repairAgent.followups[0].content[0].text
+    assert.ok(conflictPrompt.includes('自动冲突修复'))
+    assert.ok(conflictPrompt.includes(task.fixBranch))
+    assert.ok(conflictPrompt.includes(task.baseBranch))
+    assert.ok(conflictPrompt.includes('git merge'))
+    assert.ok(conflictPrompt.includes('git push'))
+    assert.ok(conflictPrompt.includes('禁止 force push'))
+    assert.ok(conflictPrompt.includes('PR_TOWER_STATUS'))
+    assert.ok(conflictPrompt.includes('累计第 2/50 轮'))
 
-    // Same head across later polls: terminal conflict is not retried automatically.
-    await service.pollAll()
-    await service.kickAutoMerge({ retryFailed: true })
-    current = service.store.snapshot().tasks[task.id]
-    assert.equal(current.autoMergeAttempts, 1)
-    assert.equal(current.autoMergeTerminal, true)
-
-    // After resolving the conflict and pushing a new head, the next poll clears the terminal state.
+    // Simulate the agent integrating the target branch, resolving conflicts, verifying and pushing.
     const pr = env.gh.prs.get('kw-96/demo#311')
     pr.headSha = 'f'.repeat(40)
     pr.mergeable = true
     pr.mergeableState = 'clean'
-    await service.pollAll()
-    await service.kickAutoMerge({ retryFailed: true })
-    current = service.store.snapshot().tasks[task.id]
+    emitAssistant(repairAgent, '已合并目标分支并解决冲突，推送更新。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 冲突已解决并通过测试\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/311')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    await service.kickCleanup()
+    const current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
     assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
     assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.conflictRepairCount, 1)
     assert.equal(current.autoMergeAttempts, 2)
     assert.equal(current.autoMergeError, null)
     assert.equal(current.autoMergeErrorCode, null)
     assert.equal(current.autoMergeTerminal, false)
     assert.equal(current.autoMergeTerminalHeadSha, null)
     assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+    assert.equal(env.agents.created.length, 1, 'no new DSH Session is created for conflict repair')
   } finally {
     await service.stop()
     await env.cleanup()
@@ -1625,7 +1640,7 @@ test('auto merge treats blocked and unknown states as retryable and merges once 
 test('after marking a Draft fix PR ready, auto merge re-reads mergeability and detects a conflict', async () => {
   const { env, service } = await setup()
   try {
-    await service.saveSettings({ autoMergeFixPr: true })
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 0 })
     await addWatch(service, env)
     addPr(env, { number: 340, mergeCommitSha: 'a'.repeat(40) })
     await service.pollAll()
@@ -1782,7 +1797,7 @@ test('manual merge lets GitHub decide for a behind branch that is still mergeabl
 test('auto merge classifies an up-to-date branch protection refusal as behind and recovers after mergeability clears', async () => {
   const { env, service } = await setup()
   try {
-    await service.saveSettings({ autoMergeFixPr: true })
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 0 })
     await addWatch(service, env)
     addPr(env, { number: 370, mergeCommitSha: 'a'.repeat(40) })
     await service.pollAll()
@@ -1899,7 +1914,7 @@ test('manual merge errors survive unknown and unstable states until GitHub confi
 test('auto merge resumes when a terminated conflict clears without changing the PR head', async () => {
   const { env, service } = await setup()
   try {
-    await service.saveSettings({ autoMergeFixPr: true })
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 0 })
     await addWatch(service, env)
     addPr(env, { number: 390, mergeCommitSha: 'a'.repeat(40) })
     await service.pollAll()
@@ -3185,6 +3200,285 @@ test('cleanup runs in a background single-flight worker and does not block merge
   } finally {
     if (releaseMergeCleanup) releaseMergeCleanup()
     if (releasePollCleanup) releasePollCleanup()
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('legacy terminal conflict tasks are queued for automatic repair, continue with the conflict prompt, and merge after push', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: false, maxConflictRepairs: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 400, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    const sessionId = task.currentSessionId
+    env.gh.setPull('kw-96/demo', {
+      number: 401, title: '[PR Tower] legacy conflict', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/401')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[task.id].autoMergeRequestedAt, null)
+    // Simulate a state left by 0.2.2 after auto merge hit a terminal conflict.
+    await service.store.mutate(draft => {
+      draft.settings.autoMergeFixPr = true
+      const current = draft.tasks[task.id]
+      current.autoMergeRequestedAt = '2026-12-17T03:00:00.000Z'
+      current.autoMergeAttempts = 1
+      current.autoMergeError = '修复 PR 与目标分支存在合并冲突，无法合并；请更新修复分支并解决冲突后重试。'
+      current.autoMergeErrorCode = 'PRTOWER_PR_CONFLICT'
+      current.autoMergeTerminal = true
+      current.autoMergeTerminalHeadSha = 'd'.repeat(40)
+      current.fixPrState = 'open'
+    })
+    await service.kickAutoMerge()
+    const repairing = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'legacy terminal conflict to queue repair')
+    await waitFor(() => !service.runtime.activeStarts.has(repairing.id), 2000, 'legacy conflict repair to settle')
+    assert.equal(repairing.conflictRepairCount, 1)
+    assert.equal(repairing.currentSessionId, sessionId)
+    assert.equal(repairing.roundsUsed, 2)
+    assert.equal(repairing.autoMergeTerminal, false)
+    assert.equal(repairing.autoMergeError, null)
+    assert.equal(repairing.autoMergeAttempts, 1, 'legacy scan queues repair without a redundant merge attempt')
+    const repairAgent = env.agents.get(sessionId)
+    assert.ok(repairAgent.followups[0].content[0].text.includes('自动冲突修复'))
+
+    emitAssistant(repairAgent, '已解决部分冲突，继续验证。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 已合并目标分支，剩余测试调整')
+    await service.reconcileAll()
+    const continuing = service.store.snapshot().tasks[task.id]
+    assert.equal(continuing.status, 'running')
+    assert.equal(continuing.roundsUsed, 3)
+    assert.equal(repairAgent.followups.length, 2)
+    const continuation = repairAgent.followups[1].content[0].text
+    assert.ok(continuation.includes('继续上一轮冲突修复工作'))
+    assert.ok(continuation.includes('自动冲突修复'))
+    assert.ok(continuation.includes('剩余测试调整'))
+    assert.ok(continuation.includes('累计第 3/50 轮'))
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+
+    const pr = env.gh.prs.get('kw-96/demo#401')
+    pr.headSha = 'e'.repeat(40)
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    emitAssistant(repairAgent, '冲突已解决并验证推送。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 冲突修复完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/401')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const merged = service.store.snapshot().tasks[task.id]
+    assert.equal(merged.status, 'done')
+    assert.equal(merged.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(merged.fixPrState, 'merged')
+    assert.equal(merged.conflictRepairCount, 1)
+    assert.equal(merged.autoMergeAttempts, 2)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('automatic conflict repair respects maxConflictRepairs and returns a persistent conflict to manual attention', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 1 })
+    await addWatch(service, env)
+    addPr(env, { number: 410, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 411, title: '[PR Tower] repeated conflict', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/411')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const repairing = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'first conflict repair')
+    await waitFor(() => !service.runtime.activeStarts.has(repairing.id), 2000, 'first conflict repair to settle')
+    const repairAgent = env.agents.get(repairing.currentSessionId)
+    assert.ok(repairAgent)
+    // Agent reports DONE but the PR is still conflicting: auto merge retries once, then budget is exhausted.
+    emitAssistant(repairAgent, '已处理但仍有冲突。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 仍需进一步解决\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/411')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.conflictRepairCount, 1)
+    assert.equal(current.fixPrMergedAt, null)
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+    assert.match(current.autoMergeError, /合并冲突/)
+    assert.equal(env.agents.created.length, 1)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 0)
+    await service.kickAutoMerge({ retryFailed: true })
+    await service.pollAll()
+    await service.kickAutoMerge({ retryFailed: true })
+    const after = service.store.snapshot().tasks[task.id]
+    assert.equal(after.conflictRepairCount, 1, 'exhausted budget does not queue another repair')
+    assert.equal(after.status, 'done')
+    assert.equal(after.autoMergeTerminal, true)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('concurrent startQueued calls serialize promotions and never start two tasks in the same workspace', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxConcurrentTasks: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 420, mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 421, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await Promise.all([service.startQueued(), service.startQueued(), service.startQueued()])
+    await waitFor(() => {
+      const tasks = Object.values(service.store.snapshot().tasks)
+      return tasks.some(t => t.status === 'running' && t.currentSessionId) && service.runtime.activeStarts.size === 0
+    }, 2000, 'first queued task to start')
+    await new Promise(resolve => setTimeout(resolve, 80))
+    let tasks = Object.values(service.store.snapshot().tasks)
+    assert.equal(tasks.filter(t => t.status === 'running').length, 1, 'only one same-workspace task is promoted')
+    assert.equal(tasks.filter(t => t.status === 'queued').length, 1)
+    assert.equal(env.agents.created.length, 1)
+    await service.startQueued()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    tasks = Object.values(service.store.snapshot().tasks)
+    assert.equal(tasks.filter(t => t.status === 'running').length, 1, 'second task still waits while the first is running')
+    assert.equal(tasks.filter(t => t.status === 'queued').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('conflict repair handoff at maxRounds keeps conflict instructions and succeeds in the successor shared Session', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 2, maxRounds: 2, maxHandoffs: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 430, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    const originalSession = task.currentSessionId
+    env.gh.setPull('kw-96/demo', {
+      number: 431, title: '[PR Tower] conflict handoff', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/431')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const repairing = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'conflict repair round 2')
+    await waitFor(() => !service.runtime.activeStarts.has(repairing.id), 2000, 'conflict repair round 2 to settle')
+    assert.equal(repairing.currentSessionId, originalSession)
+    assert.equal(repairing.roundsUsed, 2)
+    const repairAgent = env.agents.get(originalSession)
+    emitAssistant(repairAgent, [
+      '已解决一半冲突，还需继续。',
+      'PR_TOWER_HANDOFF_BEGIN',
+      '已合并目标分支并解决路由冲突，剩余测试断言待调整。',
+      'PR_TOWER_HANDOFF_END',
+      'PR_TOWER_STATUS: CONTINUE',
+      'PR_TOWER_SUMMARY: 部分冲突已解决',
+    ].join('\n'))
+    await service.reconcileAll()
+    const handedOff = service.store.snapshot().tasks[task.id]
+    assert.equal(handedOff.status, 'running')
+    assert.equal(handedOff.phase, 'resolving-conflicts')
+    assert.equal(handedOff.pendingKind, 'conflict', 'handoff keeps conflict repair mode')
+    assert.equal(handedOff.handoffCount, 1)
+    assert.equal(handedOff.conflictRepairCount, 1)
+    assert.notEqual(handedOff.currentSessionId, originalSession)
+    assert.equal(handedOff.roundsUsed, 1, 'successor shared Session starts at round 1 of its own budget')
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.get(originalSession), undefined, 'old conflict Session Agent is disposed after handoff')
+    const successorAgent = env.agents.get(handedOff.currentSessionId)
+    assert.ok(successorAgent)
+    const prompt = successorAgent.followups[0].content[0].text
+    for (const needle of [
+      '自动冲突修复执行器', '新建本会话继续本次冲突修复', '已合并目标分支并解决路由冲突', 'deadbee fix finding',
+      'git merge --no-edit FETCH_HEAD', 'git push origin ' + task.fixBranch, '禁止 force push', '不要创建新 PR', '不要合并任何 PR',
+      '第 1/2 轮',
+    ]) assert.ok(prompt.includes(needle), `conflict handoff prompt missing ${needle}`)
+    assert.equal(prompt.includes('接力会话（第 2 个会话）'), false, 'successor uses conflict repair prompt rather than generic review prompt')
+
+    const pr = env.gh.prs.get('kw-96/demo#431')
+    pr.headSha = 'f'.repeat(40)
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    emitAssistant(successorAgent, '冲突全部解决并推送。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 冲突修复完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/431')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const merged = service.store.snapshot().tasks[task.id]
+    assert.equal(merged.status, 'done')
+    assert.equal(merged.fixPrState, 'merged')
+    assert.equal(merged.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(merged.conflictRepairCount, 1)
+    assert.equal(merged.handoffCount, 1)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('manually retrying a failed conflict repair keeps conflict instructions and the same fix PR', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true, maxConflictRepairs: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 440, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 441, title: '[PR Tower] retry conflict repair', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/441')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const repairing = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'conflict repair before failure')
+    await waitFor(() => !service.runtime.activeStarts.has(repairing.id), 2000, 'conflict repair to settle')
+    const sessionId = repairing.currentSessionId
+    await service.failTask(task.id, 'conflict repair timed out')
+    let failed = service.store.snapshot().tasks[task.id]
+    assert.equal(failed.status, 'error')
+    assert.equal(failed.pendingKind, 'conflict')
+    assert.deepEqual(await service.retryTask(task.id), { retried: true })
+    let retried = service.store.snapshot().tasks[task.id]
+    assert.equal(retried.pendingKind, 'conflict')
+    await service.startQueued()
+    retried = await waitFor(() => {
+      const current = service.store.snapshot().tasks[task.id]
+      return current.status === 'running' && current.phase === 'resolving-conflicts' && current.currentSessionId ? current : null
+    }, 2000, 'retried conflict repair')
+    await waitFor(() => !service.runtime.activeStarts.has(retried.id), 2000, 'retried conflict repair to settle')
+    assert.equal(retried.currentSessionId, sessionId)
+    assert.equal(retried.conflictRepairCount, 1)
+    assert.equal(retried.roundsUsed, 3)
+    const prompt = env.agents.get(sessionId).followups[0].content[0].text
+    assert.ok(prompt.includes('自动冲突修复'))
+    assert.ok(prompt.includes('git merge --no-edit FETCH_HEAD'))
+    assert.ok(prompt.includes('不要创建新 PR'))
+    assert.equal(env.agents.created.length, 1)
+  } finally {
     await service.stop()
     await env.cleanup()
   }

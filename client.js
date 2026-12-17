@@ -44,6 +44,9 @@ window.__ModuleLoader__.load({
       'status.blocked': '需人工',
       'status.error': '失败',
       'status.cancelled': '已取消',
+      'status.pendingMerge': '待合并',
+      'status.mergeBlocked': '合并受阻',
+      'status.fixPrClosed': '修复 PR 未合并',
       'header.pollNow': '立即轮询',
       'header.polling': '轮询中…',
       'header.lastPoll': '最近轮询：{time}',
@@ -135,10 +138,12 @@ window.__ModuleLoader__.load({
       'tasks.worktreeLabel': '隔离工作区',
       'tasks.worktreeCleaned': '隔离工作区与本地/远端修复分支已清理',
       'tasks.worktreeCleanupKept': '隔离工作区已保留：{reason}',
+      'tasks.conflictResolving': '正在自动解决修复 PR 冲突（第 {attempt}/{max} 次）…',
       'tasks.searchPlaceholder': '搜索 PR 编号、标题、仓库或摘要…',
       'tasks.clearSearch': '清除搜索',
       'tasks.filter.all': '全部',
       'tasks.filter.active': '进行中',
+      'tasks.filter.pending': '待合并',
       'tasks.filter.attention': '需处理',
       'tasks.filter.done': '已完成',
       'tasks.filter.cancelled': '已取消',
@@ -157,6 +162,8 @@ window.__ModuleLoader__.load({
       'settings.maxRoundsHint': '同一工作区多个 PR 任务的累计轮次上限；达到后仍未完成则新建接力会话，若已完成则下一任务使用新会话；默认 50 轮。',
       'settings.maxHandoffs': '最大接力次数',
       'settings.maxHandoffsHint': '当前任务达到上限仍未完成时最多新建的接力会话数；超过后标记为“需人工”，默认 2 次。',
+      'settings.maxConflictRepairs': '最大自动冲突修复次数',
+      'settings.maxConflictRepairsHint': '修复 PR 合并冲突或分支落后无法合并时，最多自动启动多少次 Agent 冲突修复；每次修复会更新原修复分支并重试合并。默认 2 次；0 表示关闭自动解决，超过后转人工。',
       'settings.roundTimeout': '单轮超时（分钟）',
       'settings.roundTimeoutHint': '一轮运行超过该时间会被取消并标记失败，可手动重试。',
       'settings.autoApprove': '自动同意会话内审批（无人值守）',
@@ -252,6 +259,9 @@ window.__ModuleLoader__.load({
       'status.blocked': 'Needs attention',
       'status.error': 'Failed',
       'status.cancelled': 'Cancelled',
+      'status.pendingMerge': 'Awaiting merge',
+      'status.mergeBlocked': 'Merge blocked',
+      'status.fixPrClosed': 'Fix PR unmerged',
       'header.pollNow': 'Poll now',
       'header.polling': 'Polling…',
       'header.lastPoll': 'Last poll: {time}',
@@ -343,10 +353,12 @@ window.__ModuleLoader__.load({
       'tasks.worktreeLabel': 'Isolated worktree',
       'tasks.worktreeCleaned': 'Isolated worktree and local/remote fix branches cleaned',
       'tasks.worktreeCleanupKept': 'Isolated worktree kept: {reason}',
+      'tasks.conflictResolving': 'Automatically resolving fix PR conflicts (attempt {attempt}/{max})…',
       'tasks.searchPlaceholder': 'Search PR number, title, repo, or summary…',
       'tasks.clearSearch': 'Clear search',
       'tasks.filter.all': 'All',
       'tasks.filter.active': 'Active',
+      'tasks.filter.pending': 'Awaiting merge',
       'tasks.filter.attention': 'Attention',
       'tasks.filter.done': 'Done',
       'tasks.filter.cancelled': 'Cancelled',
@@ -365,6 +377,8 @@ window.__ModuleLoader__.load({
       'settings.maxRoundsHint': 'Cumulative rounds across PR tasks in one workspace; when reached unfinished a successor Session is created, while a task finished at the limit hands the next task a new Session; default 50.',
       'settings.maxHandoffs': 'Maximum handoffs',
       'settings.maxHandoffsHint': 'Maximum successor Sessions for an unfinished task that reached the round limit; beyond it the task becomes “Needs attention”; default 2.',
+      'settings.maxConflictRepairs': 'Maximum automatic conflict repairs',
+      'settings.maxConflictRepairsHint': 'When a fix PR has merge conflicts or is behind and unmergeable, at most this many automatic agent repair rounds run; each updates the same fix branch and retries merging. Default 2; 0 disables automatic resolution and hands off to a human.',
       'settings.roundTimeout': 'Round timeout (minutes)',
       'settings.roundTimeoutHint': 'A round exceeding this is cancelled and marked failed; retry manually.',
       'settings.autoApprove': 'Auto-approve Session prompts (unattended)',
@@ -666,6 +680,22 @@ window.__ModuleLoader__.load({
       return 'dim'
     }
 
+    function taskDisplayState(task, autoMergeEnabled) {
+      const merged = Boolean(task.fixPrMergedAt) || task.fixPrState === 'merged'
+      if (task.status === 'done' && task.fixPrUrl && !merged) {
+        if (task.fixPrState === 'closed') return { status: 'fixPrClosed', toneStatus: 'blocked', bucket: 'attention' }
+        if (task.autoMergeTerminal === true || (!autoMergeEnabled && task.fixPrMergeErrorCode)) {
+          return { status: 'mergeBlocked', toneStatus: 'blocked', bucket: 'attention' }
+        }
+        return { status: 'pendingMerge', toneStatus: 'running', bucket: 'pending' }
+      }
+      const status = task.phase === 'preparing' ? 'preparing' : task.status
+      const bucket = task.status === 'done' ? 'done'
+        : task.status === 'cancelled' ? 'cancelled'
+          : (task.status === 'blocked' || task.status === 'error') ? 'attention' : 'active'
+      return { status, toneStatus: task.status, bucket }
+    }
+
     function selectField(label, value, onChange, options, hint, key, disabled) {
       return h('label', { className: 'prt-field', key: key || label },
         h('span', { className: 'prt-label' }, label),
@@ -827,6 +857,7 @@ window.__ModuleLoader__.load({
           pollIntervalSeconds: Number(value.pollIntervalSeconds),
           maxRounds: Number(value.maxRounds),
           maxHandoffs: Number(value.maxHandoffs),
+          maxConflictRepairs: Number(value.maxConflictRepairs),
           maxConcurrentTasks: Number(value.maxConcurrentTasks),
           roundTimeoutMinutes: Number(value.roundTimeoutMinutes),
         }) : null
@@ -913,6 +944,7 @@ window.__ModuleLoader__.load({
           pollIntervalSeconds: Number(draft.pollIntervalSeconds),
           maxRounds: Number(draft.maxRounds),
           maxHandoffs: Number(draft.maxHandoffs),
+          maxConflictRepairs: Number(draft.maxConflictRepairs),
           maxConcurrentTasks: Number(draft.maxConcurrentTasks),
           roundTimeoutMinutes: Number(draft.roundTimeoutMinutes),
         }
@@ -1096,6 +1128,9 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost prt-btn--danger', onClick: () => removeWatch(watch) }, t('monitor.removeWatch')))))))
 
       const publicTaskCard = task => {
+        const display = taskDisplayState(task, settings.autoMergeFixPr === true)
+        const conflictActive = (task.status === 'running' && task.phase === 'resolving-conflicts')
+          || (task.status === 'queued' && task.pendingKind === 'conflict')
         const isFinished = task.status === 'done' || task.status === 'blocked' || task.status === 'error' || task.status === 'cancelled'
         const sessions = Array.isArray(task.sessionIds) ? task.sessionIds : []
         const shownSummary = task.summary || task.lastSummary || ''
@@ -1126,9 +1161,15 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'prt-hint', style: { marginTop: '4px' }, title: fullTime(task.cleanupAt) }, t('tasks.worktreeCleaned'))
                 : task.cleanupReason
                   ? h('div', { className: 'prt-warnText', style: { marginTop: '4px' } }, tpl(t, 'tasks.worktreeCleanupKept', { reason: task.cleanupReason }))
-                  : null),
+                  : null,
+              conflictActive
+                ? h('div', { className: 'prt-hint', style: { marginTop: '4px' } }, tpl(t, 'tasks.conflictResolving', {
+                    attempt: task.conflictRepairCount || 1,
+                    max: task.maxConflictRepairs !== null && task.maxConflictRepairs !== undefined ? task.maxConflictRepairs : (settings.maxConflictRepairs ?? 2),
+                  }))
+                : null),
             h('div', { className: 'prt-row' },
-              h(Pill, { tone: statusTone(task.status), dot: true }, t('status.' + (task.phase === 'preparing' ? 'preparing' : task.status))),
+              h(Pill, { tone: statusTone(display.toneStatus), dot: true }, t('status.' + display.status)),
               task.fixPrUrl ? h('a', { className: 'prt-link prt-small', href: task.fixPrUrl, target: '_blank', rel: 'noreferrer noopener' }, fixPrLabel + ' ↗') : null,
               canMergeFixPr
                 ? h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--primary', disabled: mergingTaskId !== null || task.fixPrMerging === true, onClick: () => mergeFixPr(task) }, fixPrMerging ? h(Spinner) : null, fixPrMerging ? t('tasks.merging') : t('tasks.mergeFixPr'))
@@ -1161,15 +1202,13 @@ window.__ModuleLoader__.load({
             h('div', { className: 'prt-emptyTitle' }, t('tasks.empty')),
             h('p', { className: 'prt-emptyText' }, t('tasks.emptyHint')))
         }
-        const filters = ['all', 'active', 'attention', 'done', 'cancelled']
-        const bucketOf = status => status === 'done' ? 'done'
-          : status === 'cancelled' ? 'cancelled'
-            : (status === 'blocked' || status === 'error') ? 'attention' : 'active'
-        const counts = { all: tasks.length, active: 0, attention: 0, done: 0, cancelled: 0 }
-        for (const task of tasks) counts[bucketOf(task.status)] += 1
+        const filters = ['all', 'active', 'pending', 'attention', 'done', 'cancelled']
+        const displayOf = task => taskDisplayState(task, settings.autoMergeFixPr === true)
+        const counts = { all: tasks.length, active: 0, pending: 0, attention: 0, done: 0, cancelled: 0 }
+        for (const task of tasks) counts[displayOf(task).bucket] += 1
         const terms = taskQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
         const filtered = tasks.filter(task => {
-          if (taskFilter !== 'all' && bucketOf(task.status) !== taskFilter) return false
+          if (taskFilter !== 'all' && displayOf(task).bucket !== taskFilter) return false
           if (terms.length === 0) return true
           const haystack = [
             '#' + task.number, String(task.number), task.title, task.repo, task.summary || '', task.lastSummary || '',
@@ -1177,8 +1216,8 @@ window.__ModuleLoader__.load({
           ].join(' ').toLowerCase()
           return terms.every(term => haystack.includes(term))
         })
-        const groups = ['active', 'attention', 'done', 'cancelled']
-          .map(bucket => ({ bucket, items: filtered.filter(task => bucketOf(task.status) === bucket) }))
+        const groups = ['active', 'pending', 'attention', 'done', 'cancelled']
+          .map(bucket => ({ bucket, items: filtered.filter(task => displayOf(task).bucket === bucket) }))
           .filter(group => group.items.length > 0)
         return h('div', null,
           h('div', { className: 'prt-taskTools' },
@@ -1253,6 +1292,12 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'prt-hint' }, t('settings.maxHandoffsHint'))),
               h('div', { className: 'prt-settingControl' },
                 h('input', { className: 'prt-input', type: 'number', min: 0, max: 10, value: draft.maxHandoffs, onChange: event => patchDraft({ maxHandoffs: event.target.value }), 'aria-label': t('settings.maxHandoffs') }))),
+            h('div', { className: 'prt-settingRow' },
+              h('div', { className: 'prt-settingText' },
+                h('div', { className: 'prt-settingTitle' }, t('settings.maxConflictRepairs')),
+                h('div', { className: 'prt-hint' }, t('settings.maxConflictRepairsHint'))),
+              h('div', { className: 'prt-settingControl' },
+                h('input', { className: 'prt-input', type: 'number', min: 0, max: 10, value: draft.maxConflictRepairs, onChange: event => patchDraft({ maxConflictRepairs: event.target.value }), 'aria-label': t('settings.maxConflictRepairs') }))),
             h('div', { className: 'prt-settingRow' },
               h('div', { className: 'prt-settingText' },
                 h('div', { className: 'prt-settingTitle' }, t('settings.maxConcurrent')),

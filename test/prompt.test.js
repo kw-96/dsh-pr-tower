@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildContinuationPrompt, buildInitialPrompt, buildSuccessorPrompt, parseAssistantStatus,
+  buildContinuationPrompt, buildInitialPrompt, buildSuccessorPrompt, buildConflictResolutionPrompt, parseAssistantStatus,
 } from '../src/host/prompt.js'
 import { DEFAULT_SETTINGS } from '../src/host/store.js'
 
@@ -79,4 +79,32 @@ test('successor prompt includes handoff, real git digest, and tells the new sess
   }
   const recovery = buildSuccessorPrompt({ ...task, handoffCount: 0 }, DEFAULT_SETTINGS, null, null, { reason: 'recovery' })
   assert.ok(recovery.includes('中断或失败'))
+})
+
+test('conflict repair prompt integrates the target branch into the existing fix PR and forbids force pushes or new PRs', () => {
+  const conflictTask = {
+    ...task, fixPrUrl: 'https://github.com/kw-96/demo/pull/99', baseBranch: 'dev', fixBranch: 'pr-tower/fix-12-aaaaaaa',
+    conflictRepairCount: 1, conflictRepairCode: 'PRTOWER_PR_CONFLICT',
+    conflictRepairReason: '修复 PR 与目标分支存在合并冲突，无法合并；请更新修复分支并解决冲突后重试。',
+  }
+  const prompt = buildConflictResolutionPrompt(conflictTask, { ...DEFAULT_SETTINGS, maxRounds: 50, maxConflictRepairs: 2 }, {
+    round: 3, reusedSession: true, errorMessage: conflictTask.conflictRepairReason,
+  })
+  for (const needle of [
+    '自动冲突修复', 'PR：#12', 'https://github.com/kw-96/demo/pull/99', 'pr-tower/fix-12-aaaaaaa', '目标分支：dev',
+    'git fetch origin dev', 'git merge --no-edit FETCH_HEAD', '禁止 rebase、force push', 'git push origin pr-tower/fix-12-aaaaaaa',
+    '不要创建新 PR', '不要合并任何 PR', '不要修改或推送目标分支', 'PR_TOWER_STATUS', '共享会话说明', '累计第 3/50 轮',
+    '第 1/2 次', conflictTask.conflictRepairReason,
+  ]) assert.ok(prompt.includes(needle), `missing ${needle}`)
+  assert.ok(prompt.includes('不要盲目使用 --ours/--theirs'))
+  const continuation = buildConflictResolutionPrompt(conflictTask, DEFAULT_SETTINGS, { round: 2, reusedSession: true, continuation: true, missingStatus: true, summary: '仍在解决冲突' })
+  assert.ok(continuation.includes('继续上一轮冲突修复工作'))
+  assert.ok(continuation.includes('没有找到规定的 PR_TOWER_STATUS'))
+  assert.ok(continuation.includes('仍在解决冲突'))
+  const handoff = buildConflictResolutionPrompt(conflictTask, { ...DEFAULT_SETTINGS, maxRounds: 50, maxConflictRepairs: 2 }, {
+    round: 1, reusedSession: false, handoff: true, handoffText: '已合并目标分支并解决一半冲突', digest: { status: ' M half-fixed.js', commits: 'deadbee partial', diffStat: '1 file changed' },
+  })
+  for (const needle of ['新建本会话继续本次冲突修复', '已合并目标分支并解决一半冲突', 'M half-fixed.js', 'deadbee partial', '以此为准', 'git merge --no-edit FETCH_HEAD', '禁止 rebase、force push', '不要创建新 PR', 'Draft/Ready', '第 1/50 轮']) {
+    assert.ok(handoff.includes(needle), `handoff conflict prompt missing ${needle}`)
+  }
 })

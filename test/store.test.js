@@ -10,6 +10,7 @@ import {
 test('default settings include the 50-round handoff contract and safe loop guards', () => {
   assert.equal(DEFAULT_SETTINGS.maxRounds, 50)
   assert.equal(DEFAULT_SETTINGS.maxHandoffs, 2)
+  assert.equal(DEFAULT_SETTINGS.maxConflictRepairs, 2)
   assert.equal(DEFAULT_SETTINGS.mode, 'review-fix')
   assert.equal(DEFAULT_SETTINGS.reviewPermissionPreset, 'read-only')
   assert.equal(DEFAULT_SETTINGS.autoMergeFixPr, false)
@@ -22,20 +23,21 @@ test('default settings include the 50-round handoff contract and safe loop guard
 test('validateSettingsPatch accepts valid patches and rejects invalid values', () => {
   const base = { ...DEFAULT_SETTINGS }
   const next = validateSettingsPatch(base, {
-    mode: 'review', maxRounds: 80, maxHandoffs: 0, pollIntervalSeconds: 30,
+    mode: 'review', maxRounds: 80, maxHandoffs: 0, maxConflictRepairs: 4, pollIntervalSeconds: 30,
     provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high',
   enabled: false, autoApprove: false, autoMergeFixPr: true, cleanupIgnoredArtifacts: true,
   })
   assert.equal(next.mode, 'review')
   assert.equal(next.maxRounds, 80)
   assert.equal(next.maxHandoffs, 0)
+  assert.equal(next.maxConflictRepairs, 4)
   assert.equal(next.reasoningEffort, 'high')
   assert.equal(next.enabled, false)
   assert.equal(next.autoApprove, false)
   assert.equal(next.autoMergeFixPr, true)
   assert.equal(next.cleanupIgnoredArtifacts, true)
   for (const patch of [
-    { mode: 'bad' }, { maxRounds: 0 }, { maxRounds: 201 }, { maxHandoffs: -1 }, { pollIntervalSeconds: 5 },
+    { mode: 'bad' }, { maxRounds: 0 }, { maxRounds: 201 }, { maxHandoffs: -1 }, { maxConflictRepairs: -1 }, { maxConflictRepairs: 11 }, { pollIntervalSeconds: 5 },
     { maxConcurrentTasks: 9 }, { provider: 'p' }, { reasoningEffort: 'high' }, { unknownKey: true },
     { fixBranchPrefix: '../evil' }, { ghCommand: '  ' }, { maxRounds: 1.5 },
     { reviewPermissionPreset: 'danger-full-access' }, { reviewPermissionPreset: 'workspace-write' },
@@ -56,6 +58,7 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   raw.watches.push({ id: 'w1', repo: 'kw-96/demo', since: '2026-01-01T00:00:00Z', workspacePath: '/tmp/demo' }, { id: 'bad', repo: 'not-a-repo' })
   raw.tasks.one = { status: 'running', sessionIds: ['s1'], roundsUsed: 3, handoffCount: 1 }
   raw.tasks.two = { status: 'weird' }
+  raw.tasks.conflict = { status: 'queued', pendingKind: 'conflict', conflictRepairCount: 1 }
   raw.workspaceSessions = {
     'id:ws-1': {
       workspaceId: 'ws-1', workspacePath: '/tmp/demo', workspaceTitle: 'demo', sessionId: 'prtower-shared-1',
@@ -74,6 +77,8 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   assert.equal(state.tasks.one.handoffCount, 1)
   assert.equal(state.tasks.two.status, 'error')
   assert.equal(state.tasks.two.pendingKind, 'initial')
+  assert.equal(state.tasks.conflict.pendingKind, 'conflict')
+  assert.equal(state.tasks.conflict.conflictRepairCount, 1)
   assert.equal(state.workspaceSessions['id:ws-1'].sessionId, 'prtower-shared-1')
   assert.equal(state.workspaceSessions['id:ws-1'].sequence, 2)
   assert.equal(state.workspaceSessions['id:ws-1'].roundsUsed, 7)
@@ -82,6 +87,7 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   const legacy = createDefaultState()
   delete legacy.settings.autoMergeFixPr
   assert.equal(normalizeState(legacy).settings.autoMergeFixPr, false)
+  assert.equal(normalizeState(legacy).settings.maxConflictRepairs, 2)
 })
 
 test('normalizeState ignores unknown settings keys from newer versions and keeps the remaining settings', () => {
