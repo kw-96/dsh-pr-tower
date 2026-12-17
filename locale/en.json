@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "PR Tower",
-    "description": "Watches newly merged GitHub PRs, creates isolated DSH Sessions to review, improve, fix, and verify them, and hands off to a new Session after 50 rounds.",
+    "description": "Watches newly merged GitHub PRs and reuses one shared DSH Session per workspace across PRs (each PR still gets an isolated worktree) to review, improve, fix, and verify them until 50 cumulative rounds, then starts a new Session.",
     "detail": "docs/DETAIL.md"
   }
 }

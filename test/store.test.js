@@ -54,6 +54,15 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   raw.watches.push({ id: 'w1', repo: 'kw-96/demo', since: '2026-01-01T00:00:00Z', workspacePath: '/tmp/demo' }, { id: 'bad', repo: 'not-a-repo' })
   raw.tasks.one = { status: 'running', sessionIds: ['s1'], roundsUsed: 3, handoffCount: 1 }
   raw.tasks.two = { status: 'weird' }
+  raw.workspaceSessions = {
+    'id:ws-1': {
+      workspaceId: 'ws-1', workspacePath: '/tmp/demo', workspaceTitle: 'demo', sessionId: 'prtower-shared-1',
+      sequence: 2, roundsUsed: 7, maxRounds: 50, agentPreset: 'standard',
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'medium' },
+      autoApprove: true, title: 'PR 防护塔 · demo · 会话 2', lastTaskId: 'task-1',
+    },
+    'id:ws-bad': { workspaceId: 'ws-bad', workspacePath: '/tmp/bad' },
+  }
   const state = normalizeState(raw)
   assert.equal(state.settings.maxRounds, 12)
   assert.equal(state.settings.autoMergeFixPr, true)
@@ -63,6 +72,11 @@ test('normalizeState recovers from corrupt state and preserves valid tasks/watch
   assert.equal(state.tasks.one.handoffCount, 1)
   assert.equal(state.tasks.two.status, 'error')
   assert.equal(state.tasks.two.pendingKind, 'initial')
+  assert.equal(state.workspaceSessions['id:ws-1'].sessionId, 'prtower-shared-1')
+  assert.equal(state.workspaceSessions['id:ws-1'].sequence, 2)
+  assert.equal(state.workspaceSessions['id:ws-1'].roundsUsed, 7)
+  assert.equal(state.workspaceSessions['id:ws-bad'], undefined)
+  assert.deepEqual(createDefaultState().workspaceSessions, {})
   const legacy = createDefaultState()
   delete legacy.settings.autoMergeFixPr
   assert.equal(normalizeState(legacy).settings.autoMergeFixPr, false)

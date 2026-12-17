@@ -81,7 +81,7 @@ test('polls a merged PR once, starts one isolated Session with chosen model/reas
     assert.ok(env.git.calls.some(([name, input]) => name === 'ensureWorktree' && input.mergeSha === 'a'.repeat(40) && input.branch === 'pr-tower/fix-8-aaaaaaa'))
     const workspace = env.workspaces.list()[0]
     assert.deepEqual(workspace.attached, [created.sessionId])
-    assert.equal(env.titles[0].title, 'PR 防护塔 · demo#8')
+    assert.equal(env.titles[0].title, 'PR 防护塔 · repo · 会话 1')
     assert.equal(created.agent.followups.length, 1)
     const prompt = created.agent.followups[0].content[0].text
     assert.ok(prompt.includes('kw-96/demo'))
@@ -246,7 +246,7 @@ test('a missing status marker triggers continuation and is flagged explicitly', 
   }
 })
 
-test('round timeout cancels the Agent and marks error; retry creates a new Session in the same worktree; cancel works', async () => {
+test('round timeout cancels the Agent and marks error; retry reuses the shared workspace Session in the same worktree; cancel works', async () => {
   const { env, service } = await setup()
   try {
     await service.saveSettings({ maxRounds: 5, roundTimeoutMinutes: 1 })
@@ -274,22 +274,30 @@ test('round timeout cancels the Agent and marks error; retry creates a new Sessi
     await service.startQueued()
     await waitFor(() => {
       const t = service.store.snapshot().tasks[task.id]
-      return t.currentSessionId && t.currentSessionId !== firstSession && env.agents.created.length === 2 ? t : null
+      return t.currentSessionId === firstSession && t.status === 'running' && env.agents.get(firstSession) ? t : null
     }, 2000, 'retry session')
     task = service.store.snapshot().tasks[task.id]
     assert.equal(task.status, 'running')
-    assert.equal(task.roundsUsed, 1)
+    assert.equal(task.currentSessionId, firstSession, 'retry reuses the active workspace Session')
+    assert.equal(task.roundsUsed, 2, 'cumulative shared-session round count increases')
+    assert.deepEqual(task.sessionIds, [firstSession], 'reused Session is not duplicated in sessionIds')
     assert.equal(task.worktreePath, worktree)
-    assert.equal(env.agents.created[1].agent.session.header.workdir, task.worktreePath)
-    const retryPrompt = env.agents.created[1].agent.followups[0].content[0].text
+    assert.equal(env.agents.created.length, 1, 'no new DSH Session is created for retry')
+    const retryAgent = env.agents.get(firstSession)
+    assert.equal(retryAgent.session.header.workdir, task.worktreePath)
+    const retryPrompt = retryAgent.followups[0].content[0].text
     assert.ok(retryPrompt.includes('中断或失败'))
+    assert.ok(retryPrompt.includes('同一 DSH 工作区共享会话'))
+    assert.ok(retryPrompt.includes('第 2/5 轮'))
+    assert.ok(retryPrompt.includes('共享会话说明'))
+    assert.ok(retryPrompt.includes('其他 PR'))
     assert.equal(env.git.calls.filter(([name]) => name === 'ensureWorktree').length, 2)
 
     assert.deepEqual(await service.cancelTask(task.id), { cancelled: true })
     task = service.store.snapshot().tasks[task.id]
     assert.equal(task.status, 'cancelled')
-    assert.equal(env.agents.created[1].agent.cancelCalls[0].kind, 'user')
-    assert.equal(env.agents.get(task.sessionIds[1]), undefined, 'cancelled Agent is disposed')
+    assert.equal(retryAgent.cancelCalls[0].kind, 'user')
+    assert.equal(env.agents.get(firstSession), undefined, 'cancelled Agent is disposed')
     assert.deepEqual(await service.cancelTask(task.id), { cancelled: false })
     await assert.rejects(service.retryTask('missing-task'), /不存在/)
   } finally {
@@ -1173,7 +1181,10 @@ test('auto merge runs in the background and does not block the scheduler while G
     assert.equal(tickResult, 'resolved', 'tick does not await slow auto merge I/O')
     const second = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.id === queued.id && t.status === 'running' && t.currentSessionId), 2000, 'queued task to start while the merge is slow')
     assert.equal(second.status, 'running')
-    assert.equal(env.agents.created.length, 2)
+    assert.equal(second.currentSessionId, first.currentSessionId, 'second task reuses the workspace shared Session')
+    assert.equal(second.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 1, 'no second Session is created in the same workspace')
+    assert.ok(env.resumed.includes(first.currentSessionId))
     release()
     await service.kickAutoMerge()
     const mergedFirst = service.store.snapshot().tasks[first.id]
@@ -2064,6 +2075,770 @@ test('turning autoMergeFixPr off aborts an in-flight Ready command and re-enabli
     assert.equal(after.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
     assert.equal(after.fixPrState, 'merged')
     assert.equal(after.autoMergeAttempts, 2)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('same workspace reuses one shared Session across PRs, switching worktrees and accumulating rounds', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxConcurrentTasks: 2 })
+    await addWatch(service, env)
+    addPr(env, { number: 40, title: 'feat: first', mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 41, title: 'feat: second', mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.status === 'running' && t.currentSessionId), 2000, 'first shared task')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'first shared task start to settle')
+    const queued = Object.values(service.store.snapshot().tasks).find(t => t.id !== first.id)
+    assert.equal(queued.status, 'queued', 'same-workspace tasks are serialized even when maxConcurrentTasks allows more')
+    assert.equal(first.roundsUsed, 1)
+    assert.equal(env.agents.created.length, 1)
+    const sessionId = first.currentSessionId
+    const firstAgent = env.agents.created[0].agent
+    assert.equal(env.titles[0].title, 'PR 防护塔 · repo · 会话 1')
+    assert.ok(firstAgent.followups[0].content[0].text.includes('累计第 1/50 轮'))
+    assert.equal(firstAgent.followups[0].content[0].text.includes('共享会话说明'), false)
+
+    emitAssistant(firstAgent, '继续。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 第一步')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[first.id].roundsUsed, 2)
+    assert.ok(firstAgent.followups[1].content[0].text.includes('第 2/50 轮'))
+    emitAssistant(firstAgent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成第一个')
+    await service.reconcileAll()
+    let current = service.store.snapshot().tasks[first.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.roundsUsed, 2)
+    assert.equal(env.agents.get(sessionId), undefined, 'Agent handle is disposed after completion but the Session stays resumable')
+    const key = `id:${first.workspaceId}`
+    assert.equal(service.store.snapshot().workspaceSessions[key].sessionId, sessionId)
+    assert.equal(service.store.snapshot().workspaceSessions[key].roundsUsed, 2)
+
+    await service.startQueued()
+    const second = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[queued.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'second shared task to reuse the Session')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'second shared task start to settle')
+    assert.equal(second.currentSessionId, sessionId, 'second PR reuses the same DSH Session')
+    assert.deepEqual(second.sessionIds, [sessionId])
+    assert.equal(second.roundsUsed, 3, 'round count accumulates across PR tasks in one Session')
+    assert.notEqual(second.worktreePath, first.worktreePath, 'each PR still gets its own isolated worktree')
+    assert.notEqual(second.fixBranch, first.fixBranch)
+    assert.equal(env.agents.created.length, 1, 'no new DSH Session is created for the second PR')
+    assert.ok(env.resumed.includes(sessionId))
+    const resumed = env.agents.get(sessionId)
+    assert.equal(resumed.session.header.workdir, second.worktreePath, 'shared Session switches to the new task worktree')
+    assert.equal(resumed.permissionPreset, 'danger-full-access')
+    assert.equal(resumed.followups.length, 1)
+    const secondPrompt = resumed.followups[0].content[0].text
+    assert.ok(secondPrompt.includes('PR：#41'))
+    assert.ok(secondPrompt.includes('累计第 3/50 轮'))
+    assert.ok(secondPrompt.includes('共享会话说明'))
+    assert.ok(secondPrompt.includes('当前工作目录与最新工具结果为准'))
+    assert.equal(service.store.snapshot().workspaceSessions[key].roundsUsed, 3)
+    assert.equal(service.store.snapshot().workspaceSessions[key].lastTaskId, second.id)
+    emitAssistant(resumed, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成第二个')
+    await service.reconcileAll()
+    current = service.store.snapshot().tasks[second.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.roundsUsed, 3)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('workspace Session rotates after cumulative rounds reach maxRounds across PRs and hands off an unfinished task', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxRounds: 3, maxHandoffs: 2, maxConcurrentTasks: 1 })
+    await addWatch(service, env)
+    for (const [number, sha] of [[50, 'a'], [51, 'b'], [52, 'c'], [53, 'd']]) {
+      addPr(env, { number, title: `feat: task ${number}`, mergeCommitSha: sha.repeat(40) })
+    }
+    await service.pollAll()
+    const task = number => Object.values(service.store.snapshot().tasks).find(t => t.number === number)
+    const startNext = async number => {
+      await service.startQueued()
+      const running = await waitFor(() => {
+        const candidate = task(number)
+        return candidate && candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+      }, 2000, `task #${number} to start`)
+      await waitFor(() => !service.runtime.activeStarts.has(running.id), 2000, `task #${number} start to settle`)
+      return service.store.snapshot().tasks[running.id]
+    }
+
+    const first = await startNext(50)
+    const session1 = first.currentSessionId
+    emitAssistant(env.agents.get(session1), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 50')
+    await service.reconcileAll()
+    assert.equal(task(50).roundsUsed, 1)
+
+    const second = await startNext(51)
+    assert.equal(second.currentSessionId, session1)
+    assert.equal(second.roundsUsed, 2)
+    emitAssistant(env.agents.get(session1), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 51')
+    await service.reconcileAll()
+
+    const third = await startNext(52)
+    assert.equal(third.currentSessionId, session1)
+    assert.equal(third.roundsUsed, 3)
+    const worktree = third.worktreePath
+    emitAssistant(env.agents.get(session1), [
+      '第三轮完成部分工作。',
+      'PR_TOWER_HANDOFF_BEGIN',
+      '已完成缓存修复的第一步，尚未完成验证。',
+      'PR_TOWER_HANDOFF_END',
+      'PR_TOWER_STATUS: CONTINUE',
+      'PR_TOWER_SUMMARY: 已到共享会话上限但任务未完成',
+    ].join('\n'))
+    await service.reconcileAll()
+    let handedOff = task(52)
+    assert.equal(handedOff.handoffCount, 1)
+    assert.equal(handedOff.sessionIds.length, 2)
+    assert.notEqual(handedOff.currentSessionId, session1, 'a full shared Session is replaced by a new one')
+    assert.equal(handedOff.previousSessionIds[0], session1)
+    assert.equal(handedOff.roundsUsed, 1)
+    assert.equal(handedOff.worktreePath, worktree, 'the successor Session continues in the same task worktree')
+    const session2 = handedOff.currentSessionId
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.get(session1), undefined, 'old shared Session Agent is disposed after rotation')
+    assert.equal(env.titles[1].title, 'PR 防护塔 · repo · 会话 2')
+    const key = `id:${first.workspaceId}`
+    let record = service.store.snapshot().workspaceSessions[key]
+    assert.equal(record.sessionId, session2)
+    assert.equal(record.sequence, 2)
+    assert.equal(record.roundsUsed, 1)
+    assert.equal(record.maxRounds, 3)
+    assert.equal(record.lastTaskId, handedOff.id)
+    const secondAgent = env.agents.get(session2)
+    assert.equal(secondAgent.session.header.workdir, worktree)
+    const successorPrompt = secondAgent.followups[0].content[0].text
+    assert.ok(successorPrompt.includes('接力会话'))
+    assert.ok(successorPrompt.includes('已完成缓存修复的第一步'))
+    assert.ok(successorPrompt.includes('第 1/3 轮'))
+    emitAssistant(secondAgent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 接力完成 52')
+    await service.reconcileAll()
+    assert.equal(task(52).status, 'done')
+    assert.equal(task(52).roundsUsed, 1)
+    record = service.store.snapshot().workspaceSessions[key]
+    assert.equal(record.roundsUsed, 1)
+
+    const fourth = await startNext(53)
+    assert.equal(fourth.currentSessionId, session2, 'later PRs reuse the rotated workspace Session')
+    assert.equal(fourth.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 2)
+    const fourthAgent = env.agents.get(session2)
+    assert.equal(fourthAgent.session.header.workdir, fourth.worktreePath)
+    assert.ok(fourthAgent.followups[0].content[0].text.includes('累计第 2/3 轮'))
+    assert.ok(fourthAgent.followups[0].content[0].text.includes('共享会话说明'))
+    assert.equal(service.store.snapshot().workspaceSessions[key].roundsUsed, 2)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('workspace Session rotates when execution identity settings change for a later PR', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 60, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    let first = await waitFor(() => {
+      const candidate = Object.values(service.store.snapshot().tasks).find(t => t.number === 60)
+      return candidate && candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 60')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 60 start to settle')
+    const session1 = first.currentSessionId
+    emitAssistant(env.agents.get(session1), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 60')
+    await service.reconcileAll()
+
+    await service.saveSettings({ provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    addPr(env, { number: 61, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const second = await waitFor(() => {
+      const candidate = Object.values(service.store.snapshot().tasks).find(t => t.number === 61)
+      return candidate && candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 61')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'task 61 start to settle')
+    assert.notEqual(second.currentSessionId, session1, 'different model identity starts a new workspace Session')
+    assert.equal(second.roundsUsed, 1)
+    assert.equal(env.agents.created.length, 2)
+    assert.deepEqual(env.agents.created[1].agentOptions, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    assert.equal(env.titles[1].title, 'PR 防护塔 · repo · 会话 2')
+    const record = service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`]
+    assert.equal(record.sessionId, second.currentSessionId)
+    assert.equal(record.sequence, 2)
+    assert.equal(record.roundsUsed, 1)
+    assert.deepEqual(record.agentOptions, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('different workspaces run separate shared Sessions concurrently while same-workspace tasks wait', async () => {
+  const { env, service } = await setup()
+  try {
+    const repo2Dir = path.join(env.root, 'repo2')
+    await mkdir(repo2Dir, { recursive: true })
+    await service.saveSettings({ maxConcurrentTasks: 2 })
+    await addWatch(service, env)
+    await service.addWatch({ repo: 'kw-96/demo2', workspacePath: repo2Dir })
+    env.gh.setPull('kw-96/demo', { number: 70, title: 'first demo', merged: true, mergedAt: '2026-12-15T12:01:00Z', mergeCommitSha: 'a'.repeat(40), labels: [] })
+    env.gh.setPull('kw-96/demo', { number: 72, title: 'second demo', merged: true, mergedAt: '2026-12-15T12:01:00Z', mergeCommitSha: 'b'.repeat(40), labels: [] })
+    env.gh.setPull('kw-96/demo2', { number: 71, title: 'demo2 task', merged: true, mergedAt: '2026-12-15T12:01:00Z', mergeCommitSha: 'c'.repeat(40), labels: [] })
+    await service.pollAll()
+    await service.startQueued()
+    await waitFor(() => Object.values(service.store.snapshot().tasks).filter(t => t.status === 'running' && t.currentSessionId).length === 2, 2000, 'two workspace tasks running concurrently')
+    await waitFor(() => service.runtime.activeStarts.size === 0, 2000, 'active starts settle')
+    const task = number => Object.values(service.store.snapshot().tasks).find(t => t.number === number)
+    const t70 = task(70)
+    const t71 = task(71)
+    const t72 = task(72)
+    assert.equal(t70.status, 'running')
+    assert.equal(t71.status, 'running')
+    assert.equal(t72.status, 'queued', 'second task in the same workspace waits for its shared Session')
+    assert.notEqual(t70.currentSessionId, t71.currentSessionId)
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.workspaces.list().length, 2)
+    emitAssistant(env.agents.get(t70.currentSessionId), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 70')
+    emitAssistant(env.agents.get(t71.currentSessionId), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 71')
+    await service.reconcileAll()
+    assert.equal(task(70).status, 'done')
+    assert.equal(task(71).status, 'done')
+    await service.startQueued()
+    const t72After = await waitFor(() => {
+      const candidate = task(72)
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'queued same-workspace task to start')
+    await waitFor(() => !service.runtime.activeStarts.has(t72After.id), 2000, 'task 72 start to settle')
+    assert.equal(t72After.currentSessionId, t70.currentSessionId, 'demo workspace reuses its shared Session')
+    assert.equal(t72After.roundsUsed, 2)
+    assert.notEqual(t72After.currentSessionId, t71.currentSessionId, 'other workspace keeps its own Session')
+    assert.equal(env.agents.created.length, 2)
+    assert.ok(env.resumed.includes(t70.currentSessionId))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('running tasks from a legacy state are adopted into workspaceSessions and later PRs reuse their Session', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 80, mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 81, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 80 && t.status === 'running' && t.currentSessionId), 2000, 'task 80')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 80 start to settle')
+    const sessionId = first.currentSessionId
+    const key = `id:${first.workspaceId}`
+    // Simulate a state written by 0.1.8 (no workspaceSessions record for the live task).
+    await service.store.mutate(draft => { delete draft.workspaceSessions[key] })
+    emitAssistant(env.agents.get(sessionId), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 80')
+    await service.reconcileAll()
+    let record = service.store.snapshot().workspaceSessions[key]
+    assert.ok(record, 'running task Session is adopted into workspaceSessions')
+    assert.equal(record.sessionId, sessionId)
+    assert.equal(record.roundsUsed, 1)
+    await service.startQueued()
+    const second = await waitFor(() => {
+      const candidate = Object.values(service.store.snapshot().tasks).find(t => t.number === 81)
+      return candidate && candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 81 to reuse adopted Session')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'task 81 start to settle')
+    assert.equal(second.currentSessionId, sessionId)
+    assert.equal(second.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 1)
+    record = service.store.snapshot().workspaceSessions[key]
+    assert.equal(record.roundsUsed, 2)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('reusing a shared workspace Session re-applies the new task worktree and review-only permissions', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 90, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 90 && t.status === 'running' && t.currentSessionId), 2000, 'task 90')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 90 start to settle')
+    const sessionId = first.currentSessionId
+    assert.equal(env.agents.get(sessionId).permissionPreset, 'danger-full-access')
+    emitAssistant(env.agents.get(sessionId), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 90')
+    await service.reconcileAll()
+
+    await service.saveSettings({ mode: 'review', reviewPermissionPreset: 'read-only' })
+    addPr(env, { number: 91, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const second = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 91 && t.status === 'running' && t.currentSessionId), 2000, 'task 91')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'task 91 start to settle')
+    assert.equal(second.mode, 'review')
+    assert.equal(second.currentSessionId, sessionId)
+    assert.equal(second.fixBranch, null)
+    assert.equal(second.currentSessionId, sessionId)
+    const agent = env.agents.get(sessionId)
+    assert.equal(agent.permissionPreset, 'read-only', 'reused Session drops write permissions for a review-only task')
+    assert.equal(agent.session.header.workdir, second.worktreePath, 'reused Session switches to the detached review worktree')
+    assert.notEqual(second.worktreePath, first.worktreePath)
+    assert.ok(agent.followups[0].content[0].text.includes('仅审查'))
+    assert.equal(env.agents.created.length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('a broken shared workspace Session is replaced with a fresh one when the next PR cannot resume it', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 100, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 100 && t.status === 'running' && t.currentSessionId), 2000, 'task 100')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 100 start to settle')
+    const brokenSession = first.currentSessionId
+    emitAssistant(env.agents.get(brokenSession), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 100')
+    await service.reconcileAll()
+
+    addPr(env, { number: 101, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const originalResume = env.agents.resume.bind(env.agents)
+    env.agents.resume = async options => {
+      if (options.resumeSessionId === brokenSession) throw new Error('persisted session is gone')
+      return originalResume(options)
+    }
+    await service.startQueued()
+    const second = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 101 && t.status === 'running' && t.currentSessionId), 2000, 'task 101')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'task 101 start to settle')
+    assert.notEqual(second.currentSessionId, brokenSession)
+    assert.equal(second.roundsUsed, 1)
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.titles[1].title, 'PR 防护塔 · repo · 会话 2')
+    const record = service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`]
+    assert.equal(record.sessionId, second.currentSessionId)
+    assert.equal(record.sequence, 2)
+    assert.equal(record.roundsUsed, 1)
+    assert.ok(env.logs.warn.some(line => line.includes('could not reuse workspace session')))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('legacy state with two running tasks in one workspace keeps both Agents alive until they converge', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 110, mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 111, mergeCommitSha: 'b'.repeat(40) })
+    addPr(env, { number: 112, mergeCommitSha: 'c'.repeat(40) })
+    await service.pollAll()
+    const tasks = Object.values(service.store.snapshot().tasks).sort((a, b) => a.number - b.number)
+    const [taskA, taskB, taskC] = tasks
+    const createLegacy = async sessionId => {
+      const handle = await env.agents.create({
+        sessionId,
+        meta: { cwd: env.repoDir, agentPreset: 'standard' },
+        agentOptions: {},
+        setup: async agentCtx => { agentCtx.mounted = 'standard' },
+      })
+      service.runtime.handles.set(sessionId, handle)
+      return handle.agent
+    }
+    const agentA = await createLegacy('prtower-legacy-a')
+    const agentB = await createLegacy('prtower-legacy-b')
+    const at = new Date(env.now()).toISOString()
+    await service.store.mutate(draft => {
+      for (const [task, sessionId] of [[taskA, 'prtower-legacy-a'], [taskB, 'prtower-legacy-b']]) {
+        const current = draft.tasks[task.id]
+        current.status = 'running'
+        current.phase = 'running'
+        current.currentSessionId = sessionId
+        current.sessionIds = [sessionId]
+        current.roundsUsed = 1
+        current.roundStartedAt = at
+        current.roundStartedEventCount = 0
+        current.lastStatus = 'running'
+      }
+    })
+    emitAssistant(agentA, '继续 A。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: A 未完成')
+    emitAssistant(agentB, '继续 B。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: B 未完成')
+    await service.reconcileAll()
+    const key = `id:${taskA.workspaceId}`
+    assert.ok(env.agents.get('prtower-legacy-a'), 'first legacy Agent stays alive')
+    assert.ok(env.agents.get('prtower-legacy-b'), 'second legacy Agent stays alive')
+    assert.equal(service.store.snapshot().workspaceSessions[key].sessionId, 'prtower-legacy-a')
+    assert.equal(service.store.snapshot().tasks[taskA.id].roundsUsed, 2)
+    assert.equal(service.store.snapshot().tasks[taskB.id].roundsUsed, 2)
+    assert.equal(agentA.followups.length, 1)
+    assert.equal(agentB.followups.length, 1)
+
+    // A second pass without a new assistant reply must not steal or dispose either live Agent.
+    await service.reconcileAll()
+    assert.ok(env.agents.get('prtower-legacy-a'))
+    assert.ok(env.agents.get('prtower-legacy-b'))
+    assert.equal(agentA.followups.length, 1)
+    assert.equal(agentB.followups.length, 1)
+
+    emitAssistant(agentA, '完成 A。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 A')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[taskA.id].status, 'done')
+    assert.equal(env.agents.get('prtower-legacy-a'), undefined, 'finished legacy Agent is released')
+    assert.ok(env.agents.get('prtower-legacy-b'), 'other legacy Agent is still running')
+    assert.equal(service.store.snapshot().workspaceSessions[key].sessionId, 'prtower-legacy-b', 'sole remaining running task is adopted')
+
+    emitAssistant(agentB, '完成 B。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 B')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[taskB.id].status, 'done')
+    assert.equal(env.agents.get('prtower-legacy-b'), undefined)
+    assert.equal(service.store.snapshot().workspaceSessions[key].sessionId, 'prtower-legacy-b')
+
+    await service.startQueued()
+    const third = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[taskC.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 112 to reuse adopted legacy Session')
+    await waitFor(() => !service.runtime.activeStarts.has(third.id), 2000, 'task 112 start to settle')
+    assert.equal(third.currentSessionId, 'prtower-legacy-b')
+    assert.equal(third.roundsUsed, 3)
+    assert.equal(env.agents.created.length, 2, 'no additional DSH Session is created for task 112')
+    assert.ok(env.resumed.includes('prtower-legacy-b'))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('cancel keeps the workspace busy until the old Agent handle finishes disposing before reuse', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 120, mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 121, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 120 && t.status === 'running' && t.currentSessionId), 2000, 'task 120')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 120 start to settle')
+    const second = Object.values(service.store.snapshot().tasks).find(t => t.number === 121)
+    const sessionId = first.currentSessionId
+    const handle = service.runtime.handles.get(sessionId)
+    const originalDispose = handle.dispose
+    let releaseDispose
+    const gate = new Promise(resolve => { releaseDispose = resolve })
+    let disposeStarted = false
+    handle.dispose = async () => {
+      disposeStarted = true
+      await gate
+      await originalDispose()
+    }
+    const cancelling = service.cancelTask(first.id)
+    await waitFor(() => service.store.snapshot().tasks[first.id].status === 'cancelled' && disposeStarted, 2000, 'cancel to enter slow dispose')
+    await service.startQueued()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(service.store.snapshot().tasks[second.id].status, 'queued', 'next task must wait while the old Agent handle is disposing')
+    assert.ok(env.agents.get(sessionId), 'old Agent still exists until its dispose completes')
+    releaseDispose()
+    await cancelling
+    assert.equal(env.agents.get(sessionId), undefined)
+    await service.startQueued()
+    const resumedTask = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[second.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 121 after dispose')
+    await waitFor(() => !service.runtime.activeStarts.has(resumedTask.id), 2000, 'task 121 start to settle')
+    assert.equal(resumedTask.currentSessionId, sessionId)
+    assert.equal(resumedTask.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 1)
+    assert.equal(env.agents.get(sessionId).followups.length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('finishing a task keeps the workspace busy until its Agent handle is disposed before the next reuse', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 130, mergeCommitSha: 'a'.repeat(40) })
+    addPr(env, { number: 131, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 130 && t.status === 'running' && t.currentSessionId), 2000, 'task 130')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 130 start to settle')
+    const second = Object.values(service.store.snapshot().tasks).find(t => t.number === 131)
+    const sessionId = first.currentSessionId
+    const handle = service.runtime.handles.get(sessionId)
+    const originalDispose = handle.dispose
+    let releaseDispose
+    const gate = new Promise(resolve => { releaseDispose = resolve })
+    let disposeStarted = false
+    handle.dispose = async () => {
+      disposeStarted = true
+      await gate
+      await originalDispose()
+    }
+    emitAssistant(env.agents.get(sessionId), '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 130')
+    const finishing = service.reconcileAll()
+    await waitFor(() => service.store.snapshot().tasks[first.id].status === 'done' && disposeStarted, 2000, 'finish to enter slow dispose')
+    await service.startQueued()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(service.store.snapshot().tasks[second.id].status, 'queued', 'next task must wait for completed task Agent disposal')
+    releaseDispose()
+    await finishing
+    await service.startQueued()
+    const next = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[second.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 131 after finish dispose')
+    await waitFor(() => !service.runtime.activeStarts.has(next.id), 2000, 'task 131 start to settle')
+    assert.equal(next.currentSessionId, sessionId)
+    assert.equal(next.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('retry waits for delayed old Agent disposal before the retried task reuses the shared Session', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 140, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 140 && t.status === 'running' && t.currentSessionId), 2000, 'task 140')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 140 start to settle')
+    const sessionId = first.currentSessionId
+    const handle = service.runtime.handles.get(sessionId)
+    const originalDispose = handle.dispose
+    let releaseDispose
+    const gate = new Promise(resolve => { releaseDispose = resolve })
+    let disposeStarted = false
+    handle.dispose = async () => {
+      disposeStarted = true
+      await gate
+      await originalDispose()
+    }
+    // Simulate a failed task whose old Agent handle is still live when retry is requested.
+    await service.store.mutate(draft => {
+      const current = draft.tasks[first.id]
+      current.status = 'error'
+      current.phase = 'error'
+      current.error = 'simulated failure'
+    })
+    const retrying = service.retryTask(first.id)
+    await waitFor(() => service.store.snapshot().tasks[first.id].status === 'queued' && disposeStarted, 2000, 'retry to enter slow dispose')
+    await service.startQueued()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(service.store.snapshot().tasks[first.id].status, 'queued', 'retry task must not start before old handle disposal completes')
+    assert.equal(env.agents.get(sessionId) !== undefined, true)
+    releaseDispose()
+    await retrying
+    assert.equal(env.agents.get(sessionId), undefined)
+    await service.startQueued()
+    const retried = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[first.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'retried task')
+    await waitFor(() => !service.runtime.activeStarts.has(retried.id), 2000, 'retried task start to settle')
+    assert.equal(retried.currentSessionId, sessionId)
+    assert.equal(retried.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('retrying an old task after other PRs used the shared Session uses the cumulative round and history warning', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxRounds: 5 })
+    await addWatch(service, env)
+    addPr(env, { number: 150, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 150 && t.status === 'running' && t.currentSessionId), 2000, 'task 150')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 150 start to settle')
+    const sessionId = first.currentSessionId
+    await service.cancelTask(first.id)
+
+    addPr(env, { number: 151, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const second = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 151 && t.status === 'running' && t.currentSessionId), 2000, 'task 151')
+    await waitFor(() => !service.runtime.activeStarts.has(second.id), 2000, 'task 151 start to settle')
+    assert.equal(second.currentSessionId, sessionId)
+    assert.equal(second.roundsUsed, 2)
+    emitAssistant(env.agents.get(sessionId), '完成 151。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 151')
+    await service.reconcileAll()
+
+    await service.retryTask(first.id)
+    await service.startQueued()
+    const retried = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[first.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'retried task 150')
+    await waitFor(() => !service.runtime.activeStarts.has(retried.id), 2000, 'retried task start to settle')
+    assert.equal(retried.currentSessionId, sessionId)
+    assert.equal(retried.roundsUsed, 3)
+    assert.equal(env.agents.created.length, 1)
+    const prompt = env.agents.get(sessionId).followups[0].content[0].text
+    assert.ok(prompt.includes('第 3/5 轮'))
+    assert.ok(prompt.includes('共享会话说明'))
+    assert.ok(prompt.includes('其他 PR'))
+    assert.ok(prompt.includes('只作为历史上下文'))
+    assert.ok(prompt.includes('此前执行摘要'))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('workspace Session rotates for agent preset, auto-approve, round-budget and resolved default model changes', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    const startAndFinish = async number => {
+      await service.startQueued()
+      const task = await waitFor(() => {
+        const candidate = Object.values(service.store.snapshot().tasks).find(t => t.number === number)
+        return candidate && candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+      }, 2000, `task ${number} to start`)
+      await waitFor(() => !service.runtime.activeStarts.has(task.id), 2000, `task ${number} start to settle`)
+      return task
+    }
+    const finish = async task => {
+      emitAssistant(env.agents.get(task.currentSessionId), `完成 ${task.number}。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 ${task.number}`)
+      await service.reconcileAll()
+    }
+    addPr(env, { number: 160, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const first = await startAndFinish(160)
+    await finish(first)
+
+    await service.saveSettings({ agentPreset: 'reviewer' })
+    addPr(env, { number: 161, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const byPreset = await startAndFinish(161)
+    assert.notEqual(byPreset.currentSessionId, first.currentSessionId)
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.created[1].meta.agentPreset, 'reviewer')
+    assert.equal(env.agents.created[1].agent.mountedPreset, 'reviewer')
+    assert.equal(service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`].agentPreset, 'reviewer')
+    await finish(byPreset)
+
+    await service.saveSettings({ autoApprove: false })
+    addPr(env, { number: 162, mergeCommitSha: 'c'.repeat(40) })
+    await service.pollAll()
+    const byApproval = await startAndFinish(162)
+    assert.notEqual(byApproval.currentSessionId, byPreset.currentSessionId)
+    assert.equal(env.agents.created.length, 3)
+    assert.notEqual(env.agents.created[2].agent.approvalPolicy, 'never')
+    assert.equal(service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`].autoApprove, false)
+    await finish(byApproval)
+
+    await service.saveSettings({ maxRounds: 7 })
+    addPr(env, { number: 163, mergeCommitSha: 'd'.repeat(40) })
+    await service.pollAll()
+    const byRounds = await startAndFinish(163)
+    assert.notEqual(byRounds.currentSessionId, byApproval.currentSessionId)
+    assert.equal(env.agents.created.length, 4)
+    assert.equal(service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`].maxRounds, 7)
+    assert.ok(env.agents.created[3].agent.followups[0].content[0].text.includes('第 1/7 轮'))
+    await finish(byRounds)
+
+    env.agentDefault.currentSelection = () => ({ provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    addPr(env, { number: 164, mergeCommitSha: 'e'.repeat(40) })
+    await service.pollAll()
+    const byDefaultModel = await startAndFinish(164)
+    assert.notEqual(byDefaultModel.currentSessionId, byRounds.currentSessionId)
+    assert.equal(env.agents.created.length, 5)
+    assert.deepEqual(env.agents.created[4].agentOptions, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    assert.deepEqual(service.store.snapshot().workspaceSessions[`id:${first.workspaceId}`].agentOptions, { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+    await finish(byDefaultModel)
+
+    addPr(env, { number: 165, mergeCommitSha: 'f'.repeat(40) })
+    await service.pollAll()
+    const reused = await startAndFinish(165)
+    assert.equal(reused.currentSessionId, byDefaultModel.currentSessionId)
+    assert.equal(reused.roundsUsed, 2)
+    assert.equal(env.agents.created.length, 5)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('retrying an old task never disposes a shared Agent currently owned by another running task', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxRounds: 5 })
+    await addWatch(service, env)
+    addPr(env, { number: 170, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const first = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 170 && t.status === 'running' && t.currentSessionId), 2000, 'task 170')
+    await waitFor(() => !service.runtime.activeStarts.has(first.id), 2000, 'task 170 start to settle')
+    const sessionId = first.currentSessionId
+    await service.cancelTask(first.id)
+
+    addPr(env, { number: 171, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    let ownerTask = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.number === 171 && t.status === 'running' && t.currentSessionId), 2000, 'task 171')
+    await waitFor(() => !service.runtime.activeStarts.has(ownerTask.id), 2000, 'task 171 start to settle')
+    assert.equal(ownerTask.currentSessionId, sessionId)
+    assert.equal(ownerTask.roundsUsed, 2)
+    const ownerAgent = env.agents.get(sessionId)
+    assert.ok(ownerAgent)
+
+    await service.retryTask(first.id)
+    assert.equal(service.store.snapshot().tasks[first.id].status, 'queued')
+    ownerTask = service.store.snapshot().tasks[ownerTask.id]
+    assert.equal(ownerTask.status, 'running')
+    assert.equal(env.agents.get(sessionId), ownerAgent, 'running task Agent must not be disposed by retrying an older task')
+    assert.equal(service.runtime.handles.has(sessionId), true)
+    assert.equal(ownerAgent.followups.length, 1)
+    assert.equal(ownerTask.roundsUsed, 2)
+    await service.startQueued()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(service.store.snapshot().tasks[first.id].status, 'queued', 'older retry waits for the running task in the same workspace')
+    assert.equal(service.store.snapshot().tasks[ownerTask.id].roundsUsed, 2)
+
+    emitAssistant(ownerAgent, '完成 171。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成 171')
+    await service.reconcileAll()
+    assert.equal(service.store.snapshot().tasks[ownerTask.id].status, 'done')
+    assert.equal(env.agents.get(sessionId), undefined)
+
+    await service.startQueued()
+    const retried = await waitFor(() => {
+      const candidate = service.store.snapshot().tasks[first.id]
+      return candidate.status === 'running' && candidate.currentSessionId ? candidate : null
+    }, 2000, 'task 170 retry after owner finished')
+    await waitFor(() => !service.runtime.activeStarts.has(retried.id), 2000, 'task 170 retry start to settle')
+    assert.equal(retried.currentSessionId, sessionId)
+    assert.equal(retried.roundsUsed, 3)
+    assert.equal(env.agents.created.length, 1)
+    assert.ok(env.agents.get(sessionId).followups[0].content[0].text.includes('第 3/5 轮'))
   } finally {
     await service.stop()
     await env.cleanup()
