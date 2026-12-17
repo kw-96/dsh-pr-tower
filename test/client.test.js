@@ -387,3 +387,64 @@ test('tasks with unmerged fix PRs are not shown as completed; merge blocked, awa
   assert.deepEqual(groups.map(group => group.props['data-status-group']), ['pending'])
   assert.ok(flattenText(groups[0]).join(' ').includes('AWAITING_MERGE_TITLE'))
 })
+
+test('conflict repair cards hide the premature auto-merge hint and unattended manual merge failures are grouped as blocked', async () => {
+  const { render, localeDicts } = await bootClientWithHooks()
+  const t = key => localeDicts.zh[key] ?? key
+  const base = {
+    repo: 'kw-96/demo', mergeCommitSha: 'a'.repeat(40), mode: 'review-fix', roundsUsed: 1, maxRounds: 50,
+    handoffCount: 0, maxHandoffs: 2, createdAt: '2026-12-15T12:00:00.000Z', updatedAt: '2026-12-15T12:00:00.000Z',
+    sessionIds: [], currentSessionId: null, summary: '', error: null, workspacePath: '/tmp/repo', worktreePath: '/tmp/wt',
+    fixPrState: 'open', fixPrMergedAt: null, fixPrDraft: false, autoMergeError: null,
+    autoMergeErrorCode: null, autoMergeTerminal: false, fixPrMergeError: null, fixPrMergeErrorCode: null,
+  }
+  const tasks = [
+    {
+      ...base, id: 'repair-running', number: 21, title: 'REPAIR_RUNNING_TITLE', status: 'running', phase: 'resolving-conflicts',
+      pendingKind: 'conflict', conflictRepairCount: 1, maxConflictRepairs: 2, autoMergeRequestedAt: '2026-12-17T03:00:00.000Z',
+      fixPrUrl: 'https://github.com/kw-96/demo/pull/21',
+    },
+    {
+      ...base, id: 'repair-queued', number: 22, title: 'REPAIR_QUEUED_TITLE', status: 'queued', phase: 'queued',
+      pendingKind: 'conflict', conflictRepairCount: 2, maxConflictRepairs: 2, autoMergeRequestedAt: '2026-12-17T03:00:00.000Z',
+      fixPrUrl: 'https://github.com/kw-96/demo/pull/22',
+    },
+    {
+      ...base, id: 'repair-blocked', number: 23, title: 'REPAIR_BLOCKED_TITLE', status: 'blocked', phase: 'blocked',
+      pendingKind: 'conflict', conflictRepairCount: 1, maxConflictRepairs: 2, autoMergeRequestedAt: '2026-12-17T03:00:00.000Z',
+      fixPrUrl: 'https://github.com/kw-96/demo/pull/23', summary: '需要人工处理',
+    },
+    {
+      ...base, id: 'manual-failed', number: 24, title: 'MANUAL_FAILED_TITLE', status: 'done', phase: 'done',
+      fixPrUrl: 'https://github.com/kw-96/demo/pull/24', autoMergeRequestedAt: null,
+      fixPrMergeError: '修复 PR 与目标分支存在合并冲突，无法合并', fixPrMergeErrorCode: 'PRTOWER_PR_CONFLICT',
+    },
+    {
+      ...base, id: 'awaiting', number: 25, title: 'AWAITING_AUTO_TITLE', status: 'done', phase: 'done',
+      fixPrUrl: 'https://github.com/kw-96/demo/pull/25', autoMergeRequestedAt: '2026-12-17T03:00:00.000Z',
+    },
+  ]
+  const snapshot = {
+    settings: { enabled: true, maxRounds: 50, maxHandoffs: 2, maxConflictRepairs: 2, autoMergeFixPr: true },
+    watches: [], tasks, repos: { items: [], fetchedAt: '2026-12-15T12:00:00.000Z', error: null },
+    runtime: { githubAuth: { ready: true }, lastPollAt: '2026-12-15T12:00:00.000Z', polling: false },
+  }
+  const api = { call: async name => name === 'state' ? { ok: true, value: snapshot } : { ok: true, value: [] }, openSession: async () => true }
+  let tree = await render({ api, t })
+  findNodes(tree, node => node.props?.role === 'tab' && flattenText(node).join('').includes(t('tab.tasks')))[0].props.onClick()
+  tree = await render({ api, t })
+  const groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+  const groupText = bucket => flattenText(groups.find(group => group.props['data-status-group'] === bucket)).join(' ')
+  const cardText = title => flattenText(findNodes(tree, node => node.props?.className === 'prt-card' && flattenText(node).join(' ').includes(title))[0]).join(' ')
+  assert.equal(cardText('REPAIR_RUNNING_TITLE').includes(t('tasks.autoMergePending')), false, 'an active conflict repair does not claim it is about to merge')
+  assert.ok(cardText('REPAIR_RUNNING_TITLE').includes(t('tasks.conflictResolving').replace('{attempt}', '1').replace('{max}', '2')))
+  assert.equal(cardText('REPAIR_QUEUED_TITLE').includes(t('tasks.autoMergePending')), false, 'a queued conflict repair does not claim it is about to merge')
+  assert.ok(cardText('REPAIR_QUEUED_TITLE').includes(t('tasks.conflictResolving').replace('{attempt}', '2').replace('{max}', '2')))
+  assert.equal(cardText('REPAIR_BLOCKED_TITLE').includes(t('tasks.autoMergePending')), false, 'a blocked repair does not claim it is about to merge')
+  assert.ok(cardText('REPAIR_BLOCKED_TITLE').includes(t('status.blocked')))
+  assert.ok(cardText('MANUAL_FAILED_TITLE').includes(t('status.mergeBlocked')), 'manual merge failure outside auto-merge is blocked even when the switch is on')
+  assert.ok(groupText('attention').includes('MANUAL_FAILED_TITLE'))
+  assert.equal(groupText('pending').includes('MANUAL_FAILED_TITLE'), false)
+  assert.ok(cardText('AWAITING_AUTO_TITLE').includes(t('tasks.autoMergePending')), 'a done task awaiting auto merge still shows the pending hint')
+  assert.ok(groupText('pending').includes('AWAITING_AUTO_TITLE'))
+})

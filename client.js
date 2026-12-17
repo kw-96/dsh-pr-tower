@@ -680,11 +680,11 @@ window.__ModuleLoader__.load({
       return 'dim'
     }
 
-    function taskDisplayState(task, autoMergeEnabled) {
+    function taskDisplayState(task, autoMergeActive) {
       const merged = Boolean(task.fixPrMergedAt) || task.fixPrState === 'merged'
       if (task.status === 'done' && task.fixPrUrl && !merged) {
         if (task.fixPrState === 'closed') return { status: 'fixPrClosed', toneStatus: 'blocked', bucket: 'attention' }
-        if (task.autoMergeTerminal === true || (!autoMergeEnabled && task.fixPrMergeErrorCode)) {
+        if (task.autoMergeTerminal === true || (Boolean(task.fixPrMergeErrorCode) && (!autoMergeActive || !task.autoMergeRequestedAt))) {
           return { status: 'mergeBlocked', toneStatus: 'blocked', bucket: 'attention' }
         }
         return { status: 'pendingMerge', toneStatus: 'running', bucket: 'pending' }
@@ -1021,6 +1021,7 @@ window.__ModuleLoader__.load({
       const tasks = Array.isArray(snap.tasks) ? snap.tasks : []
       const watches = Array.isArray(snap.watches) ? snap.watches : []
       const enabled = settings.enabled !== false
+      const autoMergeActive = enabled && settings.autoMergeFixPr === true
       const ghReady = runtime.githubAuth && runtime.githubAuth.ready === true
       const ghKnown = runtime.githubAuth !== null && runtime.githubAuth !== undefined
       const runningCount = tasks.filter(task => task.status === 'running').length
@@ -1128,7 +1129,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost prt-btn--danger', onClick: () => removeWatch(watch) }, t('monitor.removeWatch')))))))
 
       const publicTaskCard = task => {
-        const display = taskDisplayState(task, settings.autoMergeFixPr === true)
+        const display = taskDisplayState(task, autoMergeActive)
         const conflictActive = (task.status === 'running' && task.phase === 'resolving-conflicts')
           || (task.status === 'queued' && task.pendingKind === 'conflict')
         const isFinished = task.status === 'done' || task.status === 'blocked' || task.status === 'error' || task.status === 'cancelled'
@@ -1140,7 +1141,7 @@ window.__ModuleLoader__.load({
             : task.fixPrDraft === true ? t('tasks.fixPrDraft') : t('tasks.fixPr')
         const canMergeFixPr = Boolean(task.fixPrUrl) && task.status === 'done' && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
         const autoRequested = Boolean(task.autoMergeRequestedAt) && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
-        const autoPending = autoRequested && settings.enabled !== false && settings.autoMergeFixPr === true
+        const autoPending = task.status === 'done' && autoRequested && autoMergeActive
         const fixPrMerging = mergingTaskId === task.id || task.fixPrMerging === true
         const manualMergeError = !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged' ? (task.fixPrMergeError || null) : null
         const recoverableTerminal = task.autoMergeErrorCode === 'PRTOWER_PR_CONFLICT' || task.autoMergeErrorCode === 'PRTOWER_PR_BEHIND'
@@ -1203,7 +1204,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'prt-emptyText' }, t('tasks.emptyHint')))
         }
         const filters = ['all', 'active', 'pending', 'attention', 'done', 'cancelled']
-        const displayOf = task => taskDisplayState(task, settings.autoMergeFixPr === true)
+        const displayOf = task => taskDisplayState(task, autoMergeActive)
         const counts = { all: tasks.length, active: 0, pending: 0, attention: 0, done: 0, cancelled: 0 }
         for (const task of tasks) counts[displayOf(task).bucket] += 1
         const terms = taskQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
