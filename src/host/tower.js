@@ -18,8 +18,9 @@ const RETRYABLE = new Set(['error', 'blocked', 'cancelled'])
 const AUTO_MERGE_TERMINAL_CODES = new Set([
   'PRTOWER_TASK_MISSING', 'PRTOWER_NO_FIX_PR', 'PRTOWER_NOT_MERGEABLE', 'PRTOWER_FIX_PR_MISMATCH',
   'PRTOWER_FIX_PR_HEAD_REPO_MISMATCH', 'PRTOWER_FIX_PR_BRANCH_MISMATCH', 'PRTOWER_FIX_PR_BASE_MISMATCH',
-  'PRTOWER_PR_HEAD_MISSING', 'PRTOWER_PR_NOT_OPEN', 'GH_NOT_FOUND',
+  'PRTOWER_PR_HEAD_MISSING', 'PRTOWER_PR_NOT_OPEN', 'PRTOWER_PR_CONFLICT', 'PRTOWER_PR_BEHIND', 'GH_NOT_FOUND',
 ])
+const RECOVERABLE_AUTO_MERGE_CODES = new Set(['PRTOWER_PR_CONFLICT', 'PRTOWER_PR_BEHIND'])
 
 /** @param {any} resource */
 async function disposeAsync(resource) {
@@ -59,6 +60,44 @@ export function extractLastAssistantText(events) {
   return ''
 }
 
+/** Turn GitHub's mergeability fields into an actionable error; null means the merge may proceed. */
+function mergeBlockerFor(pr) {
+  const state = pr && typeof pr.mergeableState === 'string' ? pr.mergeableState.toLowerCase() : ''
+  const mergeable = pr ? pr.mergeable : null
+  if (state === 'dirty' || (mergeable === false && !state)) {
+    return new TowerError('修复 PR 与目标分支存在合并冲突，无法合并；请更新修复分支并解决冲突后重试。', 'PRTOWER_PR_CONFLICT')
+  }
+  if (state === 'behind' && mergeable === false) {
+    return new TowerError('修复分支落后于目标分支，且仓库要求分支保持最新，无法合并；请在 GitHub 更新修复分支后重试。', 'PRTOWER_PR_BEHIND')
+  }
+  if (state === 'blocked') {
+    return new TowerError('修复 PR 暂不可合并：分支保护、必需检查或必需审核尚未满足。', 'PRTOWER_PR_BLOCKED')
+  }
+  if (state === 'draft') {
+    return new TowerError('修复 PR 仍为 Draft，无法合并；请先标记为 Ready。', 'PRTOWER_PR_DRAFT')
+  }
+  if (state === 'unknown') {
+    return new TowerError('GitHub 尚在计算修复 PR 的可合并状态，请稍后重试。', 'PRTOWER_PR_STATE_UNKNOWN')
+  }
+  return null
+}
+
+/** Map raw gh merge refusal messages to actionable blockers when refreshed PR state is inconclusive. */
+function classifyGhMergeMessage(error) {
+  const text = safeMessage(error, 1200).toLowerCase()
+  if (!text) return null
+  if (/(not up[ -]?to[ -]?date|must be up[ -]?to[ -]?date|out of date|head branch.*behind|behind the base)/.test(text)) {
+    return new TowerError('修复分支落后于目标分支，且仓库要求分支保持最新，无法合并；请在 GitHub 更新修复分支后重试。', 'PRTOWER_PR_BEHIND')
+  }
+  if (/(merge commit cannot be cleanly created|merge conflict|conflicts? (?:with|in) the base)/.test(text)) {
+    return new TowerError('修复 PR 与目标分支存在合并冲突，无法合并；请更新修复分支并解决冲突后重试。', 'PRTOWER_PR_CONFLICT')
+  }
+  if (/(base branch policy prohibits|required status check|required checks|approving review|review is required|branch protection|protected branch)/.test(text)) {
+    return new TowerError('修复 PR 暂不可合并：分支保护、必需检查或必需审核尚未满足。', 'PRTOWER_PR_BLOCKED')
+  }
+  return null
+}
+
 function publicTask(task) {
   return {
     id: task.id,
@@ -83,10 +122,13 @@ function publicTask(task) {
     fixPrMergeCommitSha: task.fixPrMergeCommitSha || null,
     fixPrState: task.fixPrState || null,
     fixPrDraft: task.fixPrDraft === undefined ? null : task.fixPrDraft,
+    fixPrMergeError: task.fixPrMergeError || null,
+    fixPrMergeErrorCode: task.fixPrMergeErrorCode || null,
     autoMergeRequestedAt: task.autoMergeRequestedAt || null,
     autoMergeAttemptedAt: task.autoMergeAttemptedAt || null,
     autoMergeAttempts: task.autoMergeAttempts || 0,
     autoMergeError: task.autoMergeError || null,
+    autoMergeErrorCode: task.autoMergeErrorCode || null,
     autoMergeTerminal: task.autoMergeTerminal === true,
     sessionIds: task.sessionIds || [],
     currentSessionId: task.currentSessionId || null,
@@ -468,11 +510,16 @@ export class PrTowerService {
         fixPrMergeCommitSha: null,
         fixPrState: null,
         fixPrDraft: null,
+        fixPrHeadSha: null,
+        fixPrMergeError: null,
+        fixPrMergeErrorCode: null,
         autoMergeRequestedAt: null,
         autoMergeAttemptedAt: null,
         autoMergeAttempts: 0,
         autoMergeError: null,
+        autoMergeErrorCode: null,
         autoMergeTerminal: false,
+        autoMergeTerminalHeadSha: null,
         createdAt,
         updatedAt: createdAt,
         startedAt: null,
@@ -933,7 +980,9 @@ export class PrTowerService {
         && draft.settings.enabled && draft.settings.autoMergeFixPr && !task.autoMergeRequestedAt) {
         task.autoMergeRequestedAt = at
         task.autoMergeError = null
+        task.autoMergeErrorCode = null
         task.autoMergeTerminal = false
+        task.autoMergeTerminalHeadSha = null
       }
     })
     if (changed) await this.disposeAgent(sessionId)
@@ -1084,11 +1133,29 @@ export class PrTowerService {
       current.fixPrMergeCommitSha = pr.mergeCommitSha || current.fixPrMergeCommitSha || null
       current.fixPrState = 'merged'
       current.fixPrDraft = false
+      if (typeof pr.headSha === 'string' && pr.headSha) current.fixPrHeadSha = pr.headSha
+      current.fixPrMergeError = null
+      current.fixPrMergeErrorCode = null
       current.autoMergeError = null
+      current.autoMergeErrorCode = null
       current.autoMergeTerminal = false
+      current.autoMergeTerminalHeadSha = null
       current.updatedAt = at
     })
     return at
+  }
+
+  /** Persist the last manual merge failure on the task so the card can explain what blocked it. */
+  async recordManualMergeFailure(taskId, error) {
+    const code = error && typeof error.code === 'string' ? error.code : null
+    const message = safeMessage(error, 800)
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || current.status !== 'done' || current.fixPrMergedAt || current.fixPrState === 'closed' || current.fixPrState === 'merged') return
+      current.fixPrMergeError = message
+      current.fixPrMergeErrorCode = code
+      current.updatedAt = nowIso(this.now())
+    })
   }
 
   /** Record an authoritative open/closed state reported by GitHub for a task's fix PR. */
@@ -1099,9 +1166,54 @@ export class PrTowerService {
       current.fixPrState = state
       current.fixPrDraft = pr && pr.draft === true
       current.fixPrStateCheckedAt = nowIso(this.now())
+      const previousHead = current.fixPrHeadSha || null
+      const nextHead = pr && typeof pr.headSha === 'string' && pr.headSha ? pr.headSha : null
+      if (nextHead) current.fixPrHeadSha = nextHead
       if (state === 'closed') {
         current.autoMergeError = null
+        current.autoMergeErrorCode = null
         current.autoMergeTerminal = false
+        current.autoMergeTerminalHeadSha = null
+        current.fixPrMergeError = null
+        current.fixPrMergeErrorCode = null
+        return
+      }
+      if (state !== 'open') return
+      const blocker = mergeBlockerFor(pr)
+      const mergeState = pr && typeof pr.mergeableState === 'string' ? pr.mergeableState.toLowerCase() : ''
+      const confirmedMergeable = Boolean(pr && pr.mergeable === true && (mergeState === 'clean' || mergeState === 'unstable'))
+      const strictlyMergeable = Boolean(pr && pr.mergeable === true && mergeState === 'clean')
+      const headChanged = Boolean(nextHead && previousHead !== nextHead)
+      if (headChanged) {
+        current.fixPrMergeError = null
+        current.fixPrMergeErrorCode = null
+        if (current.autoMergeTerminal && RECOVERABLE_AUTO_MERGE_CODES.has(current.autoMergeErrorCode)) {
+          current.autoMergeTerminal = false
+          current.autoMergeTerminalHeadSha = null
+          current.autoMergeError = null
+          current.autoMergeErrorCode = null
+        }
+      }
+      if (current.autoMergeTerminal && RECOVERABLE_AUTO_MERGE_CODES.has(current.autoMergeErrorCode)) {
+        const terminalHeadChanged = Boolean(nextHead && current.autoMergeTerminalHeadSha && current.autoMergeTerminalHeadSha !== nextHead)
+        const blockerNowRetryable = Boolean(blocker && !AUTO_MERGE_TERMINAL_CODES.has(blocker.code))
+        if (terminalHeadChanged || confirmedMergeable || blockerNowRetryable) {
+          current.autoMergeTerminal = false
+          current.autoMergeTerminalHeadSha = null
+          current.autoMergeError = null
+          current.autoMergeErrorCode = null
+        }
+      }
+      if (current.fixPrMergeError) {
+        if (blocker) {
+          if (blocker.code !== current.fixPrMergeErrorCode) {
+            current.fixPrMergeError = blocker.message
+            current.fixPrMergeErrorCode = blocker.code
+          }
+        } else if (strictlyMergeable) {
+          current.fixPrMergeError = null
+          current.fixPrMergeErrorCode = null
+        }
       }
     })
   }
@@ -1217,7 +1329,9 @@ export class PrTowerService {
             const current = draft.tasks[task.id]
             if (!current || current.fixPrMergedAt || current.fixPrState === 'closed') return
             current.autoMergeError = message
+            current.autoMergeErrorCode = typeof error?.code === 'string' ? error.code : null
             current.autoMergeTerminal = terminal
+            current.autoMergeTerminalHeadSha = terminal ? (current.fixPrHeadSha || null) : null
             current.updatedAt = nowIso(this.now())
           })
         }
@@ -1289,6 +1403,18 @@ export class PrTowerService {
     if (!parsed || parsed.repo.toLowerCase() !== task.repo.toLowerCase()) {
       throw new TowerError('修复 PR 链接不属于当前任务的仓库，已拒绝合并', 'PRTOWER_FIX_PR_MISMATCH')
     }
+    const assertAutoOwnership = pr => {
+      if (!auto) return
+      if (!pr.headRepo || pr.headRepo.toLowerCase() !== task.repo.toLowerCase()) {
+        throw new TowerError(`修复 PR 的源仓库 ${pr.headRepo || '（未知）'} 不是当前任务仓库 ${task.repo}，已拒绝自动合并`, 'PRTOWER_FIX_PR_HEAD_REPO_MISMATCH')
+      }
+      if (pr.headBranch !== task.fixBranch) {
+        throw new TowerError(`修复 PR 的源分支 ${pr.headBranch || '（未知）'} 与当前任务分支 ${task.fixBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BRANCH_MISMATCH')
+      }
+      if (!pr.baseBranch || pr.baseBranch !== task.baseBranch) {
+        throw new TowerError(`修复 PR 的目标分支 ${pr.baseBranch || '（未知）'} 与任务目标分支 ${task.baseBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BASE_MISMATCH')
+      }
+    }
     if (this.runtime.mergingTasks.has(taskId)) throw new TowerError('正在合并该修复 PR，请稍候', 'PRTOWER_MERGE_IN_PROGRESS')
     this.runtime.mergingTasks.add(taskId)
     try {
@@ -1301,23 +1427,15 @@ export class PrTowerService {
           current.autoMergeAttemptedAt = at
           current.autoMergeAttempts = (current.autoMergeAttempts || 0) + 1
           current.autoMergeError = null
+          current.autoMergeErrorCode = null
           current.autoMergeTerminal = false
+          current.autoMergeTerminalHeadSha = null
           current.updatedAt = at
         })
         ensureAutoAllowed()
       }
       let pr = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
-      if (auto) {
-        if (!pr.headRepo || pr.headRepo.toLowerCase() !== task.repo.toLowerCase()) {
-          throw new TowerError(`修复 PR 的源仓库 ${pr.headRepo || '（未知）'} 不是当前任务仓库 ${task.repo}，已拒绝自动合并`, 'PRTOWER_FIX_PR_HEAD_REPO_MISMATCH')
-        }
-        if (pr.headBranch !== task.fixBranch) {
-          throw new TowerError(`修复 PR 的源分支 ${pr.headBranch || '（未知）'} 与当前任务分支 ${task.fixBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BRANCH_MISMATCH')
-        }
-        if (!pr.baseBranch || pr.baseBranch !== task.baseBranch) {
-          throw new TowerError(`修复 PR 的目标分支 ${pr.baseBranch || '（未知）'} 与任务目标分支 ${task.baseBranch} 不一致，已拒绝自动合并`, 'PRTOWER_FIX_PR_BASE_MISMATCH')
-        }
-      }
+      assertAutoOwnership(pr)
       if (pr.merged) {
         const mergedAt = await this.recordFixPrMerged(taskId, pr)
         return { merged: true, alreadyMerged: true, mergedAt }
@@ -1342,6 +1460,7 @@ export class PrTowerService {
           // A human may have marked it ready between our read and the command; re-check before failing.
           const again = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
           pr = again
+          assertAutoOwnership(pr)
           if (pr.merged) {
             const mergedAt = await this.recordFixPrMerged(taskId, pr)
             return { merged: true, alreadyMerged: true, mergedAt }
@@ -1353,13 +1472,63 @@ export class PrTowerService {
           if (pr.draft) throw readyError
           await this.recordFixPrState(taskId, 'open', pr)
         } else {
-          pr = { ...pr, draft: false }
+          // Re-read after marking Ready so mergeability comes from fresh GitHub state.
+          pr = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
+          assertAutoOwnership(pr)
+          if (pr.merged) {
+            const mergedAt = await this.recordFixPrMerged(taskId, pr)
+            return { merged: true, alreadyMerged: true, mergedAt }
+          }
+          if (pr.state !== undefined && pr.state !== 'open') {
+            if (pr.state === 'closed') await this.recordFixPrState(taskId, 'closed', pr)
+            throw new TowerError(`修复 PR 当前状态为 ${pr.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
+          }
+          if (pr.draft) throw new TowerError('修复 PR 仍为 Draft，无法合并；请先标记为 Ready。', 'PRTOWER_PR_DRAFT')
           await this.recordFixPrState(taskId, 'open', pr)
         }
       }
       ensureAutoAllowed()
       if (!pr.headSha) throw new TowerError('无法读取修复 PR 的 head 提交，已中止合并', 'PRTOWER_PR_HEAD_MISSING')
-      await callGithub(() => this.github.mergePullRequest(task.repo, parsed.number, pr.headSha, ghOptions))
+      const blocker = mergeBlockerFor(pr)
+      if (blocker) throw blocker
+      let mergeError = null
+      try {
+        await callGithub(() => this.github.mergePullRequest(task.repo, parsed.number, pr.headSha, ghOptions))
+      } catch (error) {
+        if (error && error.code === 'PRTOWER_AUTO_MERGE_ABORTED') throw error
+        mergeError = error
+      }
+      if (mergeError) {
+        if (auto && (this.runtime.stopped || autoSignal.aborted)) abortAuto()
+        ensureAutoAllowed()
+        let latest = null
+        try {
+          latest = await callGithub(() => this.github.getPullRequest(task.repo, parsed.number, ghOptions))
+        } catch (refreshError) {
+          if (refreshError && refreshError.code === 'PRTOWER_AUTO_MERGE_ABORTED') throw refreshError
+          latest = null
+        }
+        if (latest) {
+          assertAutoOwnership(latest)
+          if (latest.merged) {
+            const mergedAt = await this.recordFixPrMerged(taskId, latest)
+            return { merged: true, alreadyMerged: true, mergedAt }
+          }
+          if (latest.state !== undefined && latest.state !== 'open') {
+            if (latest.state === 'closed') await this.recordFixPrState(taskId, 'closed', latest)
+            throw new TowerError(`修复 PR 当前状态为 ${latest.state}，无法合并`, 'PRTOWER_PR_NOT_OPEN')
+          }
+          await this.recordFixPrState(taskId, 'open', latest)
+          const refreshedBlocker = mergeBlockerFor(latest)
+          if (refreshedBlocker) throw refreshedBlocker
+        }
+        const textBlocker = classifyGhMergeMessage(mergeError)
+        if (textBlocker) throw textBlocker
+        if (latest && latest.headSha && pr.headSha && latest.headSha !== pr.headSha) {
+          throw new TowerError('修复 PR 的 head 提交在合并期间发生变化，需要基于新提交重试合并。', 'PRTOWER_PR_HEAD_CHANGED')
+        }
+        throw mergeError
+      }
       let after = null
       for (let attempt = 0; attempt < 6; attempt += 1) {
         ensureAutoAllowed()
@@ -1372,6 +1541,9 @@ export class PrTowerService {
       const mergedAt = await this.recordFixPrMerged(taskId, after)
       this.info(`merged fix PR for task ${taskId}: ${task.fixPrUrl}`)
       return { merged: true, alreadyMerged: false, mergedAt }
+    } catch (error) {
+      if (!auto) await this.recordManualMergeFailure(taskId, error)
+      throw error
     } finally {
       this.runtime.mergingTasks.delete(taskId)
     }
@@ -1608,7 +1780,9 @@ export class PrTowerService {
         for (const task of Object.values(draft.tasks)) {
           if (task.autoMergeRequestedAt && task.autoMergeTerminal) {
             task.autoMergeTerminal = false
+            task.autoMergeTerminalHeadSha = null
             task.autoMergeError = null
+            task.autoMergeErrorCode = null
           }
         }
       })

@@ -168,7 +168,11 @@ class FakeGh {
     if (this.failGet) throw this.failGet
     const pr = this.prs.get(`${repo}#${number}`)
     if (!pr) throw new Error(`missing PR ${repo}#${number}`)
-    return { ...pr, state: pr.state || (pr.merged ? 'merged' : 'open'), draft: pr.draft === true, headRepo: pr.headRepo === undefined ? repo : pr.headRepo, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
+    const state = pr.state || (pr.merged ? 'merged' : 'open')
+    const draft = pr.draft === true
+    const mergeableState = pr.mergeableState !== undefined ? pr.mergeableState : (draft ? 'draft' : (state === 'open' ? 'clean' : 'dirty'))
+    const mergeable = pr.mergeable !== undefined ? pr.mergeable : (mergeableState === 'clean' || mergeableState === 'unstable')
+    return { ...pr, state, draft, mergeable, mergeableState, headRepo: pr.headRepo === undefined ? repo : pr.headRepo, url: pr.url || `https://github.com/${pr.repo}/pull/${pr.number}` }
   }
   async markReady(repo, number) {
     this.calls.push(['ready', repo, number])

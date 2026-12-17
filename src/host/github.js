@@ -209,6 +209,8 @@ export class GhClient {
       additions: Number.isFinite(data.additions) ? data.additions : null,
       deletions: Number.isFinite(data.deletions) ? data.deletions : null,
       draft: data.draft === true,
+      mergeable: typeof data.mergeable === 'boolean' ? data.mergeable : null,
+      mergeableState: typeof data.mergeable_state === 'string' ? data.mergeable_state : '',
     }
   }
 
