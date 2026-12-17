@@ -1,6 +1,6 @@
 {
   "name": "dsh-pr-tower",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "PR 防护塔：监测 GitHub 新合入 PR，同一 DSH 工作区复用一个共享会话（每 PR 独立 worktree）完成审查、优化、修复与验证，累计满 50 轮后新建会话。",
   "type": "module",
   "repository": {

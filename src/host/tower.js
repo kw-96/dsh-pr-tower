@@ -1311,6 +1311,8 @@ export class PrTowerService {
       this.warn(`legacy session ${task.currentSessionId} for task ${taskId} has cwd ${sessionCwd || '(unknown)'} instead of worktree ${task.worktreePath}; handing off`)
       await this.handoffTask(taskId, agent, '', null, {
         recoveryError: `旧版 DSH 不支持切换工作目录：已有 Session 的 cwd 为 ${sessionCwd || '未知'}，不是任务隔离 worktree ${task.worktreePath}；已改在隔离 worktree 中新建 Session 继续。`,
+        // 这是避免继续修改主工作区的强制安全迁移，不受用户配置的普通接力次数限制。
+        ignoreHandoffBudget: true,
       })
       return
     }
@@ -1487,7 +1489,11 @@ export class PrTowerService {
     }
   }
 
-  /** Create a successor Session after 50 rounds (or after a lost session), carrying a handoff summary. */
+  /**
+   * Create a successor Session after 50 rounds (or after a lost session), carrying a handoff summary.
+   * `options.ignoreHandoffBudget` is reserved for the mandatory legacy-cwd safety migration; ordinary
+   * round-limit or recovery handoffs still stop at maxHandoffs.
+   */
   async handoffTask(taskId, _agent, lastText, parsed, options = {}) {
     const state = this.store.snapshot()
     const task = state.tasks[taskId]
@@ -1495,7 +1501,7 @@ export class PrTowerService {
     const conflictMode = task.pendingKind === 'conflict'
     const settings = state.settings
     const maxHandoffs = task.maxHandoffs ?? settings.maxHandoffs
-    if ((task.handoffCount || 0) >= maxHandoffs) {
+    if (options.ignoreHandoffBudget !== true && (task.handoffCount || 0) >= maxHandoffs) {
       const message = `已达到最大接力次数（${maxHandoffs} 次，共 ${(task.handoffCount || 0) + 1} 个会话），任务仍未完成。`
         + (options.recoveryError ? ` 恢复错误：${options.recoveryError}` : '')
         + (parsed?.summary ? ` 最近摘要：${parsed.summary}` : '')
