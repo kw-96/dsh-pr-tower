@@ -2844,3 +2844,301 @@ test('retrying an old task never disposes a shared Agent currently owned by anot
     await env.cleanup()
   }
 })
+
+test('merging a fix PR automatically cleans its merged worktree and local/remote branches', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 31, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 32, title: '[PR Tower] fix demo', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '已修复并创建 PR。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 修复完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/32')
+    await service.reconcileAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.cleanupState, undefined, 'open fix PR does not trigger cleanup')
+    assert.equal(env.git.cleanupCalls.length, 0)
+
+    const result = await service.mergeFixPr(task.id)
+    assert.deepEqual(result, { merged: true, alreadyMerged: false, mergedAt: '2026-12-15T12:30:00.000Z' })
+    await service.kickCleanup()
+    const merged = service.store.snapshot().tasks[task.id]
+    assert.equal(merged.status, 'done')
+    assert.equal(merged.fixPrState, 'merged')
+    assert.equal(merged.cleanupState, 'done')
+    assert.ok(merged.cleanupAt)
+    assert.equal(merged.cleanupReason, null)
+    assert.equal(env.git.cleanupCalls.length, 1)
+    const input = env.git.cleanupCalls[0]
+    assert.equal(input.root, env.repoDir)
+    assert.equal(input.worktreePath, task.worktreePath)
+    assert.equal(input.branch, task.fixBranch)
+    assert.equal(input.expectedHead, 'd'.repeat(40))
+    assert.equal(input.baseBranch, 'main')
+    assert.equal(input.remote, 'origin')
+    const published = service.getSnapshot().tasks.find(item => item.id === task.id)
+    assert.equal(published.cleanupState, 'done')
+    assert.equal(published.cleanupAt, merged.cleanupAt)
+    assert.equal(published.worktreePath, task.worktreePath, 'historical worktree path remains visible with cleanup status')
+
+    const again = await service.mergeFixPr(task.id)
+    assert.equal(again.alreadyMerged, true)
+    assert.equal(env.git.cleanupCalls.length, 1, 'already merged task is not cleaned twice')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('polling cleans externally merged fix PRs and sweeps legacy merged tasks lacking cleanup state', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 40, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 41, title: '[PR Tower] external merge', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/41')
+    await service.reconcileAll()
+    assert.equal(env.git.cleanupCalls.length, 0)
+    env.gh.setPull('kw-96/demo', {
+      number: 41, title: '[PR Tower] external merge', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: true, mergedAt: '2026-12-16T03:00:00.000Z', mergeCommitSha: 'e'.repeat(40), headSha: 'd'.repeat(40), draft: false, state: 'merged',
+    })
+    await service.pollAll()
+    await service.kickCleanup()
+    const externallyMerged = service.store.snapshot().tasks[task.id]
+    assert.equal(externallyMerged.fixPrState, 'merged')
+    assert.equal(externallyMerged.cleanupState, 'done')
+    assert.equal(env.git.cleanupCalls.length, 1)
+    assert.equal(env.git.cleanupCalls[0].expectedHead, 'd'.repeat(40))
+
+    // Simulate a merged task migrated from an older version: no cleanup fields, no fixPrHeadSha.
+    addPr(env, { number: 42, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const legacy = Object.values(service.store.snapshot().tasks).find(item => item.number === 42)
+    assert.equal(legacy.cleanupState, undefined)
+    await service.store.mutate(draft => {
+      const current = draft.tasks[legacy.id]
+      current.status = 'done'
+      current.phase = 'done'
+      current.fixPrUrl = 'https://github.com/kw-96/demo/pull/43'
+      current.fixPrState = 'merged'
+      current.fixPrMergedAt = '2026-12-17T02:00:00.000Z'
+      delete current.cleanupState
+      delete current.cleanupAt
+      delete current.cleanupReason
+    })
+    const callsBefore = env.git.cleanupCalls.length
+    await service.pollAll()
+    await service.kickCleanup()
+    const swept = service.store.snapshot().tasks[legacy.id]
+    assert.equal(swept.cleanupState, 'done')
+    assert.equal(env.git.cleanupCalls.length, callsBefore + 1, 'merged task without cleanup state is swept')
+    assert.equal(env.git.cleanupCalls.at(-1).worktreePath, legacy.worktreePath)
+    assert.equal(env.git.cleanupCalls.at(-1).expectedHead, null, 'legacy task without fixPrHeadSha lets GitClient prove head or skip')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('cleanup keeps unsafe worktrees, retries transient errors, and rejects paths outside the plugin root', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 50, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 51, title: '[PR Tower] cleanup states', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/51')
+    await service.reconcileAll()
+    env.git.cleanupHandler = async () => ({ cleaned: false, skipped: '隔离工作区有未提交或未跟踪的改动，已保留：?? notes.txt' })
+    await service.mergeFixPr(task.id)
+    await service.kickCleanup()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.cleanupState, 'skipped')
+    assert.match(current.cleanupReason, /未提交或未跟踪/)
+    assert.equal(current.cleanupAt, null)
+    assert.equal(env.git.cleanupCalls.length, 1)
+    await service.pollAll()
+    await service.kickCleanup()
+    assert.equal(env.git.cleanupCalls.length, 1, 'explicitly skipped worktrees are not retried on every poll')
+    assert.equal(service.getSnapshot().tasks.find(item => item.id === task.id).cleanupReason, current.cleanupReason)
+
+    // Transient cleanup failures are recorded but do not undo the merged state, and are retried later.
+    await service.store.mutate(draft => {
+      const target = draft.tasks[task.id]
+      target.cleanupState = null
+      target.cleanupReason = null
+    })
+    env.git.cleanupHandler = null
+    env.git.cleanupError = new Error('remote push failed')
+    await service.pollAll()
+    await service.kickCleanup()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.cleanupState, 'error')
+    assert.match(current.cleanupReason, /remote push failed/)
+    assert.equal(current.cleanupAt, null)
+    assert.equal(env.git.cleanupCalls.length, 2)
+    env.git.cleanupError = null
+    await service.pollAll()
+    await service.kickCleanup()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'done')
+    assert.ok(current.cleanupAt)
+    assert.equal(current.cleanupReason, null)
+    assert.equal(env.git.cleanupCalls.length, 3)
+
+    // A task whose worktree path is outside the plugin's own worktree root never reaches Git cleanup.
+    addPr(env, { number: 52, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const outside = Object.values(service.store.snapshot().tasks).find(item => item.number === 52)
+    await service.store.mutate(draft => {
+      const target = draft.tasks[outside.id]
+      target.status = 'done'
+      target.phase = 'done'
+      target.worktreePath = path.join(env.root, 'outside-worktree')
+      target.fixPrState = 'merged'
+      target.fixPrMergedAt = '2026-12-17T02:00:00.000Z'
+    })
+    const callsBefore = env.git.cleanupCalls.length
+    await service.pollAll()
+    await service.kickCleanup()
+    const guarded = service.store.snapshot().tasks[outside.id]
+    assert.equal(guarded.cleanupState, 'skipped')
+    assert.match(guarded.cleanupReason, /不在 PR 防护塔管理目录内/)
+    assert.equal(env.git.cleanupCalls.length, callsBefore, 'unsafe outside path is never passed to Git cleanup')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('ignored files keep merged worktrees by default and are removed after explicit cleanupIgnoredArtifacts opt-in', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 60, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 61, title: '[PR Tower] ignored artifacts', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/61')
+    await service.reconcileAll()
+    env.git.cleanupHandler = async input => {
+      if (input.includeIgnored !== true) return { cleaned: false, code: 'ignored-files', skipped: '隔离工作区存在被 .gitignore 忽略的本地文件/目录，已保留：!! .env' }
+      return { cleaned: true, removedWorktree: true, deletedLocalBranch: true, deletedRemoteBranch: true, head: input.expectedHead }
+    }
+    await service.mergeFixPr(task.id)
+    await service.kickCleanup()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'skipped')
+    assert.equal(current.cleanupCode, 'ignored-files')
+    assert.match(current.cleanupReason, /\.env/)
+    assert.equal(env.git.cleanupCalls.length, 1)
+    assert.equal(env.git.cleanupCalls[0].includeIgnored, false, 'ignored files are protected by default')
+    await service.pollAll()
+    await service.kickCleanup()
+    assert.equal(env.git.cleanupCalls.length, 1, 'ignored skip is not retried while the setting stays off')
+
+    await service.saveSettings({ cleanupIgnoredArtifacts: true })
+    await service.kickCleanup()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'done')
+    assert.equal(current.cleanupCode, null)
+    assert.equal(current.cleanupReason, null)
+    assert.equal(env.git.cleanupCalls.length, 2, 'opt-in triggers cleanup of previously ignored-only merged worktrees')
+    assert.equal(env.git.cleanupCalls[1].includeIgnored, true)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('cleanup runs in a background single-flight worker and does not block merge RPCs or polling', async () => {
+  const { env, service } = await setup()
+  let releaseMergeCleanup
+  let releasePollCleanup
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 70, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 71, title: '[PR Tower] slow cleanup', headBranch: task.fixBranch, baseBranch: task.baseBranch,
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/71')
+    await service.reconcileAll()
+    const mergeGate = new Promise(resolve => { releaseMergeCleanup = resolve })
+    let mergeCleanupStarted = false
+    env.git.cleanupHandler = async () => {
+      mergeCleanupStarted = true
+      await mergeGate
+      return { cleaned: true, removedWorktree: true, deletedLocalBranch: true, deletedRemoteBranch: true }
+    }
+    const mergeOutcome = await Promise.race([
+      service.mergeFixPr(task.id).then(() => 'resolved'),
+      new Promise(resolve => setTimeout(() => resolve('blocked'), 250)),
+    ])
+    assert.equal(mergeOutcome, 'resolved', 'merge RPC returns without waiting for slow cleanup')
+    await waitFor(() => mergeCleanupStarted, 2000, 'background cleanup starts')
+    assert.equal(service.store.snapshot().tasks[task.id].fixPrState, 'merged')
+    assert.notEqual(service.store.snapshot().tasks[task.id].cleanupState, 'done')
+    assert.ok(service.runtime.cleanupSweep, 'cleanup worker is running in background')
+    releaseMergeCleanup()
+    await service.kickCleanup()
+    assert.equal(service.store.snapshot().tasks[task.id].cleanupState, 'done')
+
+    // A slow cleanup sweep for a legacy merged task must not keep pollAll/polling occupied.
+    addPr(env, { number: 72, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const legacy = Object.values(service.store.snapshot().tasks).find(item => item.number === 72)
+    await service.store.mutate(draft => {
+      const target = draft.tasks[legacy.id]
+      target.status = 'done'
+      target.phase = 'done'
+      target.fixPrState = 'merged'
+      target.fixPrMergedAt = '2026-12-17T02:00:00.000Z'
+    })
+    const pollGate = new Promise(resolve => { releasePollCleanup = resolve })
+    let pollCleanupStarted = false
+    env.git.cleanupHandler = async () => {
+      pollCleanupStarted = true
+      await pollGate
+      return { cleaned: true, removedWorktree: true, deletedLocalBranch: true, deletedRemoteBranch: true }
+    }
+    const pollOutcome = await Promise.race([
+      service.pollAll().then(() => 'resolved'),
+      new Promise(resolve => setTimeout(() => resolve('blocked'), 250)),
+    ])
+    assert.equal(pollOutcome, 'resolved', 'pollAll returns without waiting for slow cleanup')
+    assert.equal(service.runtime.polling, false, 'polling lock is released while cleanup continues in background')
+    await waitFor(() => pollCleanupStarted, 2000, 'legacy cleanup starts in background')
+    assert.notEqual(service.store.snapshot().tasks[legacy.id].cleanupState, 'done')
+    releasePollCleanup()
+    await service.kickCleanup()
+    assert.equal(service.store.snapshot().tasks[legacy.id].cleanupState, 'done')
+  } finally {
+    if (releaseMergeCleanup) releaseMergeCleanup()
+    if (releasePollCleanup) releasePollCleanup()
+    await service.stop()
+    await env.cleanup()
+  }
+})

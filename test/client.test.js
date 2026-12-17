@@ -210,6 +210,34 @@ test('task cards show manual merge errors alongside auto-merge errors and keep t
   assert.match(t('tasks.autoMergeTerminalRetryableError'), /开启自动合并时/)
 })
 
+test('task cards show merged worktree cleanup status and the exact reason when it was kept', async () => {
+  const { render, localeDicts } = await bootClientWithHooks()
+  const t = key => localeDicts.zh[key] ?? key
+  const base = {
+    repo: 'kw-96/demo', mergeCommitSha: 'a'.repeat(40), mode: 'review-fix', roundsUsed: 1, maxRounds: 50,
+    handoffCount: 0, maxHandoffs: 2, createdAt: '2026-12-15T12:00:00.000Z', updatedAt: '2026-12-15T12:00:00.000Z',
+    fixPrUrl: null, sessionIds: [], currentSessionId: null, summary: '', error: null,
+    workspacePath: '/tmp/repo', worktreePath: '/tmp/wt',
+  }
+  const snapshot = {
+    settings: { enabled: true, maxRounds: 50, maxHandoffs: 2, autoMergeFixPr: false },
+    watches: [],
+    tasks: [
+      { ...base, id: 'cleaned', number: 1, title: 'CLEANED_TITLE', status: 'done', phase: 'done', cleanupState: 'done', cleanupAt: '2026-12-17T02:00:00.000Z', cleanupReason: null },
+      { ...base, id: 'kept', number: 2, title: 'KEPT_TITLE', status: 'done', phase: 'done', cleanupState: 'skipped', cleanupAt: null, cleanupReason: 'DIRTY_WORKTREE_REASON' },
+    ],
+    repos: { items: [], fetchedAt: '2026-12-15T12:00:00.000Z', error: null },
+    runtime: { githubAuth: { ready: true }, lastPollAt: '2026-12-15T12:00:00.000Z', polling: false },
+  }
+  const api = { call: async name => name === 'state' ? { ok: true, value: snapshot } : { ok: true, value: [] }, openSession: async () => true }
+  let tree = await render({ api, t })
+  findNodes(tree, node => node.props?.role === 'tab' && flattenText(node).join('').includes(t('tab.tasks')))[0].props.onClick()
+  tree = await render({ api, t })
+  const texts = flattenText(tree)
+  assert.ok(texts.includes(t('tasks.worktreeCleaned')), 'cleaned merged task shows cleanup status')
+  assert.ok(texts.includes(t('tasks.worktreeCleanupKept').replace('{reason}', 'DIRTY_WORKTREE_REASON')), 'preserved worktree shows the exact reason')
+})
+
 test('task list status filters partition tasks and render only cards in the selected bucket', async () => {
   const { render, localeDicts } = await bootClientWithHooks()
   const t = key => localeDicts.zh[key] ?? key

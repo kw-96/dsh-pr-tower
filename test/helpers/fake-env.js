@@ -204,10 +204,22 @@ class FakeGit {
   constructor() {
     this.calls = []
     this.digestValue = { status: ' M src/a.js', commits: 'deadbee fix finding', diffStat: '1 file changed, 2 insertions(+), 1 deletion(-)' }
+    this.cleanupCalls = []
+    this.cleanupResult = null
+    this.cleanupError = null
+    this.cleanupHandler = null
   }
   async topLevel(dir) { this.calls.push(['topLevel', dir]); return dir }
   async ensureWorktree(input) { this.calls.push(['ensureWorktree', input]); return { created: true, path: input.path, branch: input.branch, head: input.mergeSha } }
   async digest(worktreePath, baseSha) { this.calls.push(['digest', worktreePath, baseSha]); return this.digestValue }
+  async cleanupMergedWorktree(input) {
+    this.calls.push(['cleanupMergedWorktree', input])
+    this.cleanupCalls.push(input)
+    if (this.cleanupHandler) return this.cleanupHandler(input)
+    if (this.cleanupError) throw this.cleanupError
+    if (this.cleanupResult) return { ...this.cleanupResult }
+    return { cleaned: true, removedWorktree: true, deletedLocalBranch: true, deletedRemoteBranch: true, head: input.expectedHead || 'a'.repeat(40) }
+  }
 }
 
 /** @param {{ root?: string }} [options] */

@@ -227,6 +227,123 @@ export class GitClient {
     }
   }
 
+  /**
+   * Safely remove a merged task's isolated worktree and its local/remote fix branches.
+   * Never deletes when the worktree has uncommitted/untracked changes, when local or remote
+   * branch heads do not match the merged PR head, or when ownership of the expected head
+   * cannot be established. The caller is responsible for checking that worktreePath belongs
+   * to the plugin's own worktree root.
+   * @param {{ root: string, worktreePath: string, branch: string, expectedHead?: string | null, baseBranch?: string | null, remote?: string, includeIgnored?: boolean }} input
+   */
+  async cleanupMergedWorktree(input) {
+    const { root, worktreePath, branch, expectedHead = null, baseBranch = null, remote = 'origin', includeIgnored = false } = input || {}
+    const validToken = value => typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value.trim()) && !value.trim().startsWith('-')
+    const branchName = typeof branch === 'string' ? branch.trim() : ''
+    const remoteName = typeof remote === 'string' ? remote.trim() : ''
+    const skipResult = (code, skipped) => ({ cleaned: false, code, skipped })
+    if (!root || !worktreePath || !path.isAbsolute(worktreePath)) return skipResult('invalid', '缺少有效的仓库或隔离工作区路径，已保留')
+    if (!validToken(branchName)) return skipResult('invalid', '无效的修复分支名，已保留')
+    if (!validToken(remoteName)) return skipResult('invalid', '无效的 Git 远端名，已保留')
+    let head = typeof expectedHead === 'string' ? expectedHead.trim().toLowerCase() : ''
+    if (head && !/^[0-9a-f]{7,64}$/.test(head)) return skipResult('invalid', '无效的已合入 PR head 记录，已保留')
+
+    let worktreeExists = false
+    try {
+      const stat = await fs.stat(worktreePath)
+      if (!stat.isDirectory()) return skipResult('invalid', '隔离工作区路径不是目录，已保留')
+      worktreeExists = true
+    } catch (error) {
+      if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) {
+        throw new Error(`无法读取隔离工作区路径 ${worktreePath}：${safeMessage(error, 200)}`)
+      }
+    }
+    let worktreeHead = null
+    if (worktreeExists) {
+      let status
+      let rev
+      try {
+        const statusArgs = ['status', '--porcelain', '--untracked-files=all']
+        if (includeIgnored !== true) statusArgs.push('--ignored')
+        status = (await this.run(worktreePath, statusArgs, { timeoutMs: 60000 })).trim()
+        rev = (await this.run(worktreePath, ['rev-parse', 'HEAD'], { timeoutMs: 30000 })).trim()
+      } catch (error) {
+        throw new Error(`隔离工作区状态无法读取，已保留待重试：${safeMessage(error, 300)}`)
+      }
+      if (status) {
+        const lines = status.split(/\r?\n/).filter(Boolean)
+        const onlyIgnored = includeIgnored !== true && lines.every(line => line.startsWith('!!'))
+        if (onlyIgnored) {
+          return skipResult('ignored-files', truncate(`隔离工作区存在被 .gitignore 忽略的本地文件/目录，已保留：${lines.slice(0, 8).join('；')}`, 800))
+        }
+        return skipResult('worktree-dirty', truncate(`隔离工作区有未提交或未跟踪的改动，已保留：${status}`, 800))
+      }
+      worktreeHead = rev.toLowerCase()
+    }
+
+    let localHead = null
+    try {
+      const localRef = `refs/heads/${branchName}`
+      const out = await this.run(root, ['for-each-ref', '--format=%(objectname) %(refname)', localRef], { timeoutMs: 30000 })
+      for (const line of out.split(/\r?\n/)) {
+        const [sha, ref] = line.split(' ')
+        if (ref === localRef && /^[0-9a-f]{7,64}$/i.test(String(sha || ''))) localHead = sha.toLowerCase()
+      }
+    } catch (error) {
+      throw new Error(`无法读取本地分支 ${branchName}，已保留待重试：${safeMessage(error, 300)}`)
+    }
+    const localExists = Boolean(localHead)
+
+    const remoteRef = `refs/heads/${branchName}`
+    let remoteHead = null
+    try {
+      const out = await this.run(root, ['ls-remote', '--heads', remoteName, remoteRef], { timeoutMs: 120000 })
+      for (const line of out.split(/\r?\n/)) {
+        const [sha, ref] = line.split('\t')
+        if (ref === remoteRef && /^[0-9a-f]{7,64}$/i.test(String(sha || ''))) remoteHead = sha.toLowerCase()
+      }
+    } catch (error) {
+      throw new Error(`无法查询远端分支 ${remoteName}/${branchName}，已保留待重试：${safeMessage(error, 300)}`)
+    }
+
+    if (!head) {
+      // Older tasks may not have fixPrHeadSha recorded. Only accept the remote branch head as
+      // the merged head after proving it is already an ancestor of the fetched target branch.
+      if (!remoteHead) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录且远端分支不存在，已保留以便核对')
+      if (!validToken(typeof baseBranch === 'string' ? baseBranch.trim() : '')) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录，已保留以便核对')
+      let fetchedBase = null
+      try {
+        await this.fetchBranch(root, remoteName, baseBranch.trim())
+        fetchedBase = (await this.run(root, ['merge-base', remoteHead, 'FETCH_HEAD'], { timeoutMs: 30000 })).trim().toLowerCase()
+      } catch (error) {
+        throw new Error(`无法确认远端分支已并入目标分支，已保留待重试：${safeMessage(error, 300)}`)
+      }
+      if (fetchedBase !== remoteHead) return skipResult('missing-proof', '缺少已合入 PR 的 head 记录且远端分支未并入目标分支，已保留')
+      head = remoteHead
+    }
+
+    if (worktreeExists && worktreeHead !== head) return skipResult('head-mismatch', `隔离工作区 HEAD ${String(worktreeHead).slice(0, 12)} 与已合入 PR head ${head.slice(0, 12)} 不一致，已保留`)
+    if (localExists && localHead !== head) return skipResult('head-mismatch', `本地分支 ${branchName} 的 HEAD ${String(localHead).slice(0, 12)} 与已合入 PR head ${head.slice(0, 12)} 不一致，已保留`)
+    if (remoteHead && remoteHead !== head) return skipResult('head-mismatch', `远端分支 ${remoteName}/${branchName} 的 HEAD ${remoteHead.slice(0, 12)} 与已合入 PR head ${head.slice(0, 12)} 不一致，已保留`)
+
+    let removedWorktree = false
+    if (worktreeExists) {
+      await this.run(root, ['worktree', 'remove', '--force', worktreePath], { timeoutMs: 120000 })
+      removedWorktree = true
+    }
+    try { await this.run(root, ['worktree', 'prune'], { timeoutMs: 30000 }) } catch { /* best effort metadata cleanup */ }
+    let deletedLocalBranch = false
+    if (localExists) {
+      await this.run(root, ['branch', '-D', branchName], { timeoutMs: 30000 })
+      deletedLocalBranch = true
+    }
+    let deletedRemoteBranch = false
+    if (remoteHead) {
+      await this.run(root, ['push', remoteName, '--delete', remoteRef], { timeoutMs: 120000 })
+      deletedRemoteBranch = true
+    }
+    return { cleaned: true, removedWorktree, deletedLocalBranch, deletedRemoteBranch, head }
+  }
+
   /** Best-effort cleanup of a failed/temporary worktree; never removes the branch or user files. */
   async removeWorktree(root, worktreePath) {
     try {
