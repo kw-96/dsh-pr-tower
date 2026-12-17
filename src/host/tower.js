@@ -204,6 +204,7 @@ export class PrTowerService {
       lastTickAt: null,
       githubAuth: null,
       activeStarts: new Set(),
+      startPromises: new Map(),
       processedIdle: new Map(),
       handles: new Map(),
       handleOwners: new Map(),
@@ -274,6 +275,16 @@ export class PrTowerService {
       } catch (error) {
         this.warn(`auto merge sweep stopped with an error: ${safeMessage(error)}`)
       }
+    }
+    if (this.runtime.startQueuedSweep) {
+      try {
+        await this.runtime.startQueuedSweep
+      } catch (error) {
+        this.warn(`queued task sweep stopped with an error: ${safeMessage(error)}`)
+      }
+    }
+    if (this.runtime.startPromises.size > 0) {
+      await Promise.allSettled([...this.runtime.startPromises.values()])
     }
     if (this.runtime.cleanupSweep) {
       try {
@@ -987,9 +998,14 @@ export class PrTowerService {
   /** Start a queued task (runs in the background after atomic status promotion). */
   async runTaskStart(taskId, kind) {
     try {
+      if (this.runtime.stopped) return
       const task = this.store.snapshot().tasks[taskId]
       if (!task || task.status !== 'running') return
       await this.prepareWorktree(taskId)
+      if (this.runtime.stopped) {
+        await this.requeueStoppedStart(taskId)
+        return
+      }
       if (this.store.snapshot().tasks[taskId]?.status !== 'running') return
       const previousSummary = task.lastSummary || task.summary || task.error || ''
       let digest = null
@@ -999,6 +1015,23 @@ export class PrTowerService {
       await this.createSession(taskId, { kind, handoffText: previousSummary || null, digest, reason: kind === 'retry' ? 'retry' : undefined })
     } catch (error) {
       await this.failTask(taskId, safeMessage(error, 1200))
+    }
+  }
+
+  /** Restore a task promoted from the queue during shutdown so the next Host start can run it normally. */
+  async requeueStoppedStart(taskId) {
+    try {
+      await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current || current.status !== 'running' || current.currentSessionId || current.phase !== 'preparing') return
+        current.status = 'queued'
+        current.phase = 'queued'
+        current.startedAt = null
+        current.roundStartedAt = null
+        current.updatedAt = nowIso(this.now())
+      })
+    } catch (error) {
+      this.warn(`could not requeue stopped task ${taskId}: ${safeMessage(error)}`)
     }
   }
 
@@ -1024,6 +1057,7 @@ export class PrTowerService {
 
   /** One serialized promotion pass: enforce global slots and one running task per workspace. */
   async startQueuedOnce() {
+    if (this.runtime.stopped) return
     const state = this.store.snapshot()
     const settings = state.settings
     if (!settings.enabled) return
@@ -1036,7 +1070,7 @@ export class PrTowerService {
     for (const key of this.runtime.busyWorkspaces.keys()) busyWorkspaces.add(key)
     let launched = 0
     for (const candidate of queued) {
-      if (launched >= slots) break
+      if (this.runtime.stopped || launched >= slots) break
       const workspaceKey = workspaceKeyFor(candidate)
       if (busyWorkspaces.has(workspaceKey)) continue
       let kind = null
@@ -1058,12 +1092,20 @@ export class PrTowerService {
         continue
       }
       if (!kind) continue
+      if (this.runtime.stopped) {
+        await this.requeueStoppedStart(candidate.id)
+        break
+      }
       busyWorkspaces.add(workspaceKey)
       launched += 1
       this.runtime.activeStarts.add(candidate.id)
-      void this.runTaskStart(candidate.id, kind)
+      const startPromise = this.runTaskStart(candidate.id, kind)
         .catch(error => this.warn(`start task ${candidate.id} failed: ${safeMessage(error)}`))
-        .finally(() => this.runtime.activeStarts.delete(candidate.id))
+        .finally(() => {
+          this.runtime.activeStarts.delete(candidate.id)
+          this.runtime.startPromises.delete(candidate.id)
+        })
+      this.runtime.startPromises.set(candidate.id, startPromise)
     }
   }
 

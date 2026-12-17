@@ -3361,6 +3361,65 @@ test('concurrent startQueued calls serialize promotions and never start two task
   }
 })
 
+test('stop wins over an in-flight promotion pass and leaves queued tasks for the next Host start', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 425, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const sweep = service.startQueued()
+    await service.stop()
+    await sweep
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const task = Object.values(service.store.snapshot().tasks)[0]
+    assert.equal(task.status, 'queued')
+    assert.equal(task.phase, 'queued')
+    assert.equal(task.currentSessionId, null)
+    assert.equal(env.agents.created.length, 0, 'no Agent or Session starts after stop')
+    assert.equal(service.runtime.handles.size, 0)
+    assert.equal(service.runtime.startPromises.size, 0)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('stop waits for an in-flight task start and does not create a session after shutdown begins', async () => {
+  const { env, service } = await setup()
+  let releasePrepare = null
+  let prepareEntered = false
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 426, mergeCommitSha: 'b'.repeat(40) })
+    await service.pollAll()
+    const originalEnsure = env.git.ensureWorktree.bind(env.git)
+    env.git.ensureWorktree = async input => {
+      prepareEntered = true
+      await new Promise(resolve => { releasePrepare = resolve })
+      return originalEnsure(input)
+    }
+    const sweep = service.startQueued()
+    await waitFor(() => prepareEntered, 2000, 'worktree preparation to start')
+    let stopSettled = false
+    const stopping = service.stop().then(() => { stopSettled = true })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(stopSettled, false, 'stop waits for the in-flight task start')
+    releasePrepare()
+    await stopping
+    await sweep
+    const task = Object.values(service.store.snapshot().tasks)[0]
+    assert.equal(task.status, 'queued', 'the interrupted promotion is returned to the queue')
+    assert.equal(task.phase, 'queued')
+    assert.equal(task.currentSessionId, null)
+    assert.equal(env.agents.created.length, 0, 'no Session is created after stop was requested')
+    assert.equal(service.runtime.handles.size, 0)
+  } finally {
+    if (releasePrepare) releasePrepare()
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
 test('conflict repair handoff at maxRounds keeps conflict instructions and succeeds in the successor shared Session', async () => {
   const { env, service } = await setup()
   try {
