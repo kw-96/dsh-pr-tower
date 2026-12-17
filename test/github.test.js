@@ -45,6 +45,7 @@ test('GhClient calls gh with scrubbed env and parses repo list/search/PR detail'
         number: 2, title: 'merged', html_url: 'https://github.com/kw-96/demo/pull/2', merged: true, merged_at: '2026-12-15T12:02:00Z',
         merge_commit_sha: 'a'.repeat(40), base: { ref: 'main', sha: 'b'.repeat(40) }, head: { ref: 'feat/x', sha: 'c'.repeat(40), repo: { full_name: 'kw-96/demo' } },
         user: { login: 'alice' }, labels: [{ name: 'enhancement' }], changed_files: 3, additions: 10, deletions: 2, draft: false,
+        mergeable: true, mergeable_state: 'clean',
       }) }
     }
     throw new Error(`unexpected gh call: ${args.join(' ')}`)
@@ -65,6 +66,8 @@ test('GhClient calls gh with scrubbed env and parses repo list/search/PR detail'
   assert.equal(pr.mergeCommitSha, 'a'.repeat(40))
   assert.equal(pr.baseBranch, 'main')
   assert.equal(pr.headRepo, 'kw-96/demo')
+  assert.equal(pr.mergeable, true)
+  assert.equal(pr.mergeableState, 'clean')
   assert.equal(pr.author, 'alice')
   assert.deepEqual(pr.labels, ['enhancement'])
   assert.ok(calls.some(call => call.args.includes('q=repo:kw-96/demo is:pr is:merged merged:>=2026-12-14')))
@@ -132,6 +135,8 @@ test('getPullRequest includes lifecycle state and parsePullRequestUrl extracts r
   assert.equal(pr.state, 'closed')
   assert.equal(pr.merged, false)
   assert.equal(pr.headRepo, 'forker/demo')
+  assert.equal(pr.mergeable, null)
+  assert.equal(pr.mergeableState, '')
   assert.deepEqual(parsePullRequestUrl('https://github.com/kw-96/demo/pull/31'), { repo: 'kw-96/demo', number: 31 })
   assert.deepEqual(parsePullRequestUrl('https://ghe.example.com/org/repo/pull/12/files'), { repo: 'org/repo', number: 12 })
   assert.equal(parsePullRequestUrl('https://github.com/kw-96/demo/issues/31'), null)

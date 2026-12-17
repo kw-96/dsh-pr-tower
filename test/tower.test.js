@@ -869,7 +869,9 @@ test('autoMergeFixPr records failures, retries on later polls, and stops while t
     task = service.store.snapshot().tasks[task.id]
     assert.equal(task.status, 'done')
     assert.equal(task.fixPrMergedAt, null)
-    assert.match(task.autoMergeError, /Required status check/)
+    assert.match(task.autoMergeError, /分支保护|必需检查|必需审核/)
+    assert.equal(task.autoMergeErrorCode, 'PRTOWER_PR_BLOCKED')
+    assert.equal(task.autoMergeTerminal, false)
     assert.equal(task.autoMergeAttempts, 1)
     assert.equal(task.fixPrState, 'open')
     assert.equal(task.fixPrDraft, false)
@@ -882,7 +884,7 @@ test('autoMergeFixPr records failures, retries on later polls, and stops while t
     task = service.store.snapshot().tasks[task.id]
     assert.equal(task.fixPrMergedAt, null)
     assert.equal(task.autoMergeAttempts, 1)
-    assert.match(task.autoMergeError, /Required status check/)
+    assert.match(task.autoMergeError, /分支保护|必需检查|必需审核/)
     assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1, 'switch off prevents automatic retries')
 
     await service.saveSettings({ autoMergeFixPr: true })
@@ -1390,6 +1392,491 @@ test('stop aborts a slow Ready-failure recheck without issuing a merge', async (
     assert.equal(after.autoMergeError, null)
     assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
     assert.equal(env.gh.prs.get('kw-96/demo#191').merged, false)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('manual merge reports a conflict clearly, persists it on the task, and clears it after the PR head changes', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 300, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 301, title: '[PR Tower] fix 300', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/301')
+    await service.reconcileAll()
+    task = service.store.snapshot().tasks[task.id]
+    const callsBefore = env.gh.calls.length
+    await assert.rejects(service.mergeFixPr(task.id), error => error.code === 'PRTOWER_PR_CONFLICT' && /合并冲突/.test(error.message))
+    const mergeAttemptCalls = env.gh.calls.slice(callsBefore).map(([name]) => name)
+    assert.equal(mergeAttemptCalls.includes('merge'), false, 'preflight conflict never calls gh pr merge')
+    assert.equal(mergeAttemptCalls.includes('ready'), false)
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrState, 'open')
+    assert.equal(task.fixPrMergedAt, null)
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+    assert.match(task.fixPrMergeError, /合并冲突/)
+    assert.equal(task.fixPrHeadSha, 'd'.repeat(40))
+    const publicTask = service.getSnapshot().tasks.find(item => item.id === task.id)
+    assert.match(publicTask.fixPrMergeError, /合并冲突/)
+    assert.equal(publicTask.fixPrMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+    assert.equal(env.gh.prs.get('kw-96/demo#301').merged, false)
+
+    // Pushing a new head after resolving the conflict clears the stale error during state sync.
+    const pr = env.gh.prs.get('kw-96/demo#301')
+    pr.headSha = 'f'.repeat(40)
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrHeadSha, 'f'.repeat(40))
+    assert.equal(task.fixPrMergeError, null)
+    assert.equal(task.fixPrMergeErrorCode, null)
+
+    const result = await service.mergeFixPr(task.id)
+    assert.equal(result.merged, true)
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(task.fixPrState, 'merged')
+    assert.equal(task.fixPrMergeError, null)
+    assert.equal(task.fixPrMergeErrorCode, null)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('manual merge reports behind, blocked, unknown, and still-draft states without calling gh pr merge', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 330, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 331, title: '[PR Tower] fix 330', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: true, mergeableState: 'behind',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/331')
+    await service.reconcileAll()
+    const pr = env.gh.prs.get('kw-96/demo#331')
+    const expectBlocker = async (mergeableState, mergeable, code, pattern) => {
+      pr.mergeableState = mergeableState
+      pr.mergeable = mergeable
+      await assert.rejects(service.mergeFixPr(task.id), error => error.code === code && pattern.test(error.message))
+      const current = service.store.snapshot().tasks[task.id]
+      assert.equal(current.fixPrMergeErrorCode, code)
+      assert.match(current.fixPrMergeError, pattern)
+      assert.equal(current.fixPrMergedAt, null)
+    }
+    await expectBlocker('behind', false, 'PRTOWER_PR_BEHIND', /保持最新|落后于目标分支/)
+    await expectBlocker('blocked', true, 'PRTOWER_PR_BLOCKED', /分支保护|必需检查|必需审核/)
+    await expectBlocker('unknown', null, 'PRTOWER_PR_STATE_UNKNOWN', /可合并状态|稍后重试/)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+
+    // Once GitHub reports clean again, stale manual errors disappear during sync.
+    pr.mergeableState = 'clean'
+    pr.mergeable = true
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeError, null)
+    assert.equal(task.fixPrMergeErrorCode, null)
+
+    // A Draft that still reports draft after gh pr ready is refused before any merge attempt.
+    pr.draft = true
+    pr.mergeableState = 'draft'
+    pr.mergeable = false
+    env.gh.markReady = async (repo, number) => { env.gh.calls.push(['ready', repo, number]) }
+    await assert.rejects(service.mergeFixPr(task.id), error => error.code === 'PRTOWER_PR_DRAFT' && /仍为 Draft/.test(error.message))
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_DRAFT')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('auto merge stops on a conflicted fix PR and resumes automatically once the PR head changes', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 310, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 311, title: '[PR Tower] fix 310', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/311')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.fixPrMergedAt, null)
+    assert.equal(current.fixPrMergeError, null)
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.equal(current.autoMergeTerminalHeadSha, 'd'.repeat(40))
+    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+    assert.match(current.autoMergeError, /合并冲突/)
+    assert.equal(current.fixPrState, 'open')
+    assert.equal(env.gh.calls.some(([name]) => name === 'ready' || name === 'merge'), false)
+
+    // Same head across later polls: terminal conflict is not retried automatically.
+    await service.pollAll()
+    await service.kickAutoMerge({ retryFailed: true })
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+
+    // After resolving the conflict and pushing a new head, the next poll clears the terminal state.
+    const pr = env.gh.prs.get('kw-96/demo#311')
+    pr.headSha = 'f'.repeat(40)
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    await service.kickAutoMerge({ retryFailed: true })
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeError, null)
+    assert.equal(current.autoMergeErrorCode, null)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.equal(current.autoMergeTerminalHeadSha, null)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('auto merge treats blocked and unknown states as retryable and merges once GitHub reports clean', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 320, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 321, title: '[PR Tower] fix 320', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'blocked',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/321')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.match(current.autoMergeError, /分支保护|必需检查|必需审核/)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+
+    const pr = env.gh.prs.get('kw-96/demo#321')
+    pr.mergeableState = 'unknown'
+    pr.mergeable = null
+    await service.pollAll()
+    await service.kickAutoMerge()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.match(current.autoMergeError, /可合并状态|稍后重试/)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+
+    pr.mergeableState = 'clean'
+    pr.mergeable = true
+    await service.pollAll()
+    await service.kickAutoMerge()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 3)
+    assert.equal(current.autoMergeError, null)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('after marking a Draft fix PR ready, auto merge re-reads mergeability and detects a conflict', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 340, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 341, title: '[PR Tower] fix 340', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: true, state: 'open',
+    })
+    env.gh.markReady = async (repo, number) => {
+      env.gh.calls.push(['ready', repo, number])
+      const pr = env.gh.prs.get(`${repo}#${number}`)
+      pr.draft = false
+      pr.mergeable = false
+      pr.mergeableState = 'dirty'
+    }
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/341')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    const current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.status, 'done')
+    assert.equal(current.fixPrDraft, false)
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.match(current.autoMergeError, /合并冲突/)
+    assert.equal(current.autoMergeTerminalHeadSha, 'd'.repeat(40))
+    assert.equal(env.gh.calls.filter(([name]) => name === 'ready').length, 1)
+    assert.equal(env.gh.calls.some(([name]) => name === 'merge'), false)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('auto merge retries with the new head when the fix PR changes during the merge command', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 350, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 351, title: '[PR Tower] fix 350', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: true, mergeableState: 'clean',
+    })
+    const originalMerge = env.gh.mergePullRequest.bind(env.gh)
+    let mergeAttempts = 0
+    env.gh.mergePullRequest = async (repo, number, sha) => {
+      mergeAttempts += 1
+      if (mergeAttempts === 1) {
+        env.gh.prs.get(`${repo}#${number}`).headSha = 'f'.repeat(40)
+        throw new Error('Head branch was modified. Review and try again.')
+      }
+      return originalMerge(repo, number, sha)
+    }
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/351')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, null)
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.match(current.autoMergeError, /head 提交在合并期间发生变化/)
+    assert.equal(current.fixPrHeadSha, 'f'.repeat(40))
+
+    await service.pollAll()
+    await service.kickAutoMerge({ retryFailed: true })
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(mergeAttempts, 2)
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeError, null)
+    assert.ok(env.gh.calls.some(([name, repo, number, sha]) => name === 'merge' && repo === 'kw-96/demo' && number === 351 && sha === 'f'.repeat(40)))
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('manual merge lets GitHub decide for a behind branch that is still mergeable and succeeds when protections allow', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 360, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 361, title: '[PR Tower] fix 360', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: true, mergeableState: 'behind',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/361')
+    await service.reconcileAll()
+    const result = await service.mergeFixPr(task.id)
+    assert.equal(result.merged, true)
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(task.fixPrState, 'merged')
+    assert.equal(task.fixPrMergeError, null)
+    assert.ok(env.gh.calls.some(([name, repo, number]) => name === 'merge' && repo === 'kw-96/demo' && number === 361), 'behind+mergeable PR is passed to gh pr merge')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('auto merge classifies an up-to-date branch protection refusal as behind and recovers after mergeability clears', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 370, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 371, title: '[PR Tower] fix 370', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: true, mergeableState: 'behind',
+    })
+    env.gh.failMerge = new Error('X Pull request kw-96/demo#371 is not mergeable: the head branch is not up to date with the base branch.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.\n')
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/371')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, null)
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_BEHIND')
+    assert.equal(current.autoMergeTerminalHeadSha, 'd'.repeat(40))
+    assert.match(current.autoMergeError, /保持最新|落后于目标分支/)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+
+    // Same behind state across a poll: terminal failure is not retried automatically.
+    await service.pollAll()
+    await service.kickAutoMerge({ retryFailed: true })
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
+
+    // Once GitHub reports the PR mergeable (even with the same head), the next poll resumes the worker.
+    env.gh.failMerge = null
+    const pr = env.gh.prs.get('kw-96/demo#371')
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    await service.kickAutoMerge()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeError, null)
+    assert.equal(current.autoMergeErrorCode, null)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.equal(current.autoMergeTerminalHeadSha, null)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('manual merge errors survive unknown and unstable states until GitHub confirms clean', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 380, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    let task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 381, title: '[PR Tower] fix 380', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/381')
+    await service.reconcileAll()
+    await assert.rejects(service.mergeFixPr(task.id), error => error.code === 'PRTOWER_PR_CONFLICT')
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+
+    // dirty -> unknown at the same head must keep an error, not clear it as if merged state recovered.
+    const pr = env.gh.prs.get('kw-96/demo#381')
+    pr.mergeableState = 'unknown'
+    pr.mergeable = null
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_STATE_UNKNOWN')
+    assert.match(task.fixPrMergeError, /可合并状态|稍后重试/)
+
+    // Explicit clean+mergeable clears the stale manual error.
+    pr.mergeableState = 'clean'
+    pr.mergeable = true
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeError, null)
+    assert.equal(task.fixPrMergeErrorCode, null)
+
+    // A gh refusal mapped to a blocker must remain visible while GitHub still reports unstable, then clear on clean.
+    pr.mergeableState = 'unstable'
+    pr.mergeable = true
+    env.gh.failMerge = new Error('Required status check "ci" is expected')
+    await assert.rejects(service.mergeFixPr(task.id), error => error.code === 'PRTOWER_PR_BLOCKED' && /分支保护|必需检查|必需审核/.test(error.message))
+    task = service.store.snapshot().tasks[task.id]
+    assert.match(task.fixPrMergeError, /分支保护|必需检查|必需审核/)
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_BLOCKED')
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.match(task.fixPrMergeError, /分支保护|必需检查|必需审核/)
+    assert.equal(task.fixPrMergeErrorCode, 'PRTOWER_PR_BLOCKED')
+
+    env.gh.failMerge = null
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    task = service.store.snapshot().tasks[task.id]
+    assert.equal(task.fixPrMergeError, null)
+    assert.equal(task.fixPrMergeErrorCode, null)
+    const result = await service.mergeFixPr(task.id)
+    assert.equal(result.merged, true)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('auto merge resumes when a terminated conflict clears without changing the PR head', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ autoMergeFixPr: true })
+    await addWatch(service, env)
+    addPr(env, { number: 390, mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    env.gh.setPull('kw-96/demo', {
+      number: 391, title: '[PR Tower] fix 390', headBranch: task.fixBranch, baseBranch: 'main',
+      merged: false, mergedAt: null, mergeCommitSha: null, headSha: 'd'.repeat(40), draft: false, state: 'open',
+      mergeable: false, mergeableState: 'dirty',
+    })
+    emitAssistant(env.agents.created[0].agent, '完成。\nPR_TOWER_STATUS: DONE\nPR_TOWER_SUMMARY: 完成\nPR_TOWER_FIX_PR: https://github.com/kw-96/demo/pull/391')
+    await service.reconcileAll()
+    await service.kickAutoMerge()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.autoMergeAttempts, 1)
+    assert.equal(current.autoMergeTerminal, true)
+    assert.equal(current.autoMergeErrorCode, 'PRTOWER_PR_CONFLICT')
+    assert.equal(current.autoMergeTerminalHeadSha, 'd'.repeat(40))
+
+    // The same head becomes clean (for example after the base branch moves to remove the conflict).
+    const pr = env.gh.prs.get('kw-96/demo#391')
+    pr.mergeable = true
+    pr.mergeableState = 'clean'
+    await service.pollAll()
+    await service.kickAutoMerge()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.fixPrMergedAt, '2026-12-15T12:30:00.000Z')
+    assert.equal(current.fixPrState, 'merged')
+    assert.equal(current.autoMergeAttempts, 2)
+    assert.equal(current.autoMergeError, null)
+    assert.equal(current.autoMergeErrorCode, null)
+    assert.equal(current.autoMergeTerminal, false)
+    assert.equal(current.autoMergeTerminalHeadSha, null)
+    assert.equal(env.gh.calls.filter(([name]) => name === 'merge').length, 1)
   } finally {
     await service.stop()
     await env.cleanup()

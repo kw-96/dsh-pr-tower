@@ -118,7 +118,9 @@ window.__ModuleLoader__.load({
       'tasks.autoMergePending': '即将自动合并修复 PR…',
       'tasks.autoMerging': '正在自动合并修复 PR…',
       'tasks.autoMergeError': '自动合并失败：{message}；可手动合并，开启自动合并时会在后续轮询中重试。',
-      'tasks.autoMergeTerminalError': '自动合并已中止：{message}；不会自动重试，请手动合并或检查修复 PR。',
+      'tasks.autoMergeTerminalError': '自动合并已中止：{message}；不会自动重试，请手动处理或重新开启开关。',
+      'tasks.autoMergeTerminalRetryableError': '自动合并已中止：{message}；修复 PR 的 head 更新或状态恢复后会再次尝试，也可手动合并。',
+      'tasks.mergeError': '合并修复 PR 失败：{message}',
       'tasks.summary': '结果摘要',
       'tasks.lastRound': '最近一轮',
       'tasks.error': '错误',
@@ -320,7 +322,9 @@ window.__ModuleLoader__.load({
       'tasks.autoMergePending': 'Fix PR will be merged automatically…',
       'tasks.autoMerging': 'Auto-merging fix PR…',
       'tasks.autoMergeError': 'Auto-merge failed: {message}. You can merge manually; it retries on later polls while auto-merge is on.',
-      'tasks.autoMergeTerminalError': 'Auto-merge stopped: {message}. It will not retry automatically; merge manually or inspect the fix PR.',
+      'tasks.autoMergeTerminalError': 'Auto-merge stopped: {message}. It will not retry automatically; handle it manually or re-enable auto-merge.',
+      'tasks.autoMergeTerminalRetryableError': 'Auto-merge stopped: {message}. It retries after the fix PR head changes or mergeability recovers; you can also merge manually.',
+      'tasks.mergeError': 'Merging the fix PR failed: {message}',
       'tasks.summary': 'Result summary',
       'tasks.lastRound': 'Last round',
       'tasks.error': 'Error',
@@ -1090,6 +1094,8 @@ window.__ModuleLoader__.load({
         const autoRequested = Boolean(task.autoMergeRequestedAt) && !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged'
         const autoPending = autoRequested && settings.enabled !== false && settings.autoMergeFixPr === true
         const fixPrMerging = mergingTaskId === task.id || task.fixPrMerging === true
+        const manualMergeError = !task.fixPrMergedAt && task.fixPrState !== 'closed' && task.fixPrState !== 'merged' ? (task.fixPrMergeError || null) : null
+        const recoverableTerminal = task.autoMergeErrorCode === 'PRTOWER_PR_CONFLICT' || task.autoMergeErrorCode === 'PRTOWER_PR_BEHIND'
         return h('div', { key: task.id, className: 'prt-card' },
           h('div', { className: 'prt-taskHead' },
             h('div', { style: { minWidth: 0, flex: '1 1 340px' } },
@@ -1117,10 +1123,12 @@ window.__ModuleLoader__.load({
               key: id, type: 'button', className: 'prt-btn prt-btn--sm prt-btn--ghost', onClick: () => openSession(id),
             }, (id === task.currentSessionId ? t('tasks.currentSession') : tpl(t, 'tasks.session', { n: index + 1 })) + ' ↗'))) : null,
           autoRequested && task.autoMergeError
-            ? h('div', { className: 'prt-warnText', role: 'alert', style: { marginTop: '8px' } }, tpl(t, task.autoMergeTerminal ? 'tasks.autoMergeTerminalError' : 'tasks.autoMergeError', { message: task.autoMergeError }))
-            : autoPending
-              ? h('div', { className: 'prt-hint', role: 'status', style: { marginTop: '8px' } }, task.fixPrMerging ? t('tasks.autoMerging') : t('tasks.autoMergePending'))
-              : null,
+            ? h('div', { className: 'prt-warnText', role: 'alert', style: { marginTop: '8px' } }, tpl(t, task.autoMergeTerminal ? (recoverableTerminal ? 'tasks.autoMergeTerminalRetryableError' : 'tasks.autoMergeTerminalError') : 'tasks.autoMergeError', { message: task.autoMergeError }))
+            : manualMergeError
+              ? h('div', { className: 'prt-warnText', role: 'alert', style: { marginTop: '8px' } }, tpl(t, 'tasks.mergeError', { message: manualMergeError }))
+              : autoPending
+                ? h('div', { className: 'prt-hint', role: 'status', style: { marginTop: '8px' } }, task.fixPrMerging ? t('tasks.autoMerging') : t('tasks.autoMergePending'))
+                : null,
           task.error ? h('div', { className: 'prt-errText' }, h('strong', null, t('tasks.error') + '：'), task.error) : null,
           task.status === 'blocked' && shownSummary ? h('div', { className: 'prt-warnText' }, shownSummary) : null,
           task.status !== 'blocked' && shownSummary ? h('div', { className: 'prt-summary' }, h('div', { className: 'prt-label', style: { marginBottom: '4px' } }, t('tasks.summary')), shownSummary) : null,
