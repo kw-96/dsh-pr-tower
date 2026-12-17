@@ -2151,6 +2151,53 @@ test('same workspace reuses one shared Session across PRs, switching worktrees a
   }
 })
 
+test('reconciling a shared Session reads its title through sessionTitle without appending duplicate renames', async () => {
+  const { env, service } = await setup()
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 45, mergeCommitSha: 'e'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    const sessionId = task.currentSessionId
+    assert.equal(env.titles.length, 1)
+    await service.reconcileAll()
+    await service.reconcileAll()
+    assert.equal(env.titles.length, 1, '已设置标题后，重复协调不应反复写入 session/title')
+
+    // 外部修改标题后只恢复一次，后续协调回归只读。
+    env.titles.push({ sessionId, title: '外部标题' })
+    await service.reconcileAll()
+    assert.equal(env.titles.length, 3)
+    assert.deepEqual(env.debug.get(env.agents.get(sessionId).session), { title: 'PR 防护塔 · repo · 会话 1' })
+    await service.reconcileAll()
+    assert.equal(env.titles.length, 3)
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('a normalized shared Session title is stored as accepted and does not cause repeated rename writes', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ titlePrefix: 'PR  防护塔' })
+    await addWatch(service, env)
+    addPr(env, { number: 46, mergeCommitSha: 'f'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    assert.equal(env.titles.length, 1)
+    assert.equal(env.titles[0].title, 'PR 防护塔 · repo · 会话 1')
+    const key = `id:${task.workspaceId}`
+    assert.equal(service.store.snapshot().workspaceSessions[key].title, 'PR 防护塔 · repo · 会话 1')
+    await service.reconcileAll()
+    await service.reconcileAll()
+    assert.equal(env.titles.length, 1, '规范化后的标题已持久化，不应重复重命名')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
 test('workspace Session rotates after cumulative rounds reach maxRounds across PRs and hands off an unfinished task', async () => {
   const { env, service } = await setup()
   try {

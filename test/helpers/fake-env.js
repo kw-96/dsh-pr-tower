@@ -295,7 +295,15 @@ export async function createFakeEnv() {
     },
   }
   env.debug = {
-    rename(session, title) { env.titles.push({ sessionId: session.id, title }); session.title = title },
+    rename(session, title) {
+      const normalized = String(title).replace(/\s+/gu, ' ').trim().slice(0, 120)
+      env.titles.push({ sessionId: session.id, title: normalized })
+      return { title: normalized }
+    },
+    get(session) {
+      const latest = [...env.titles].reverse().find(entry => entry.sessionId === session.id)
+      return latest ? { title: latest.title } : undefined
+    },
   }
   env.modelController = {
     async catalog() {
