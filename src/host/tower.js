@@ -787,7 +787,7 @@ export class PrTowerService {
     if (existing) await this.disposeAgent(existing.sessionId, taskId)
     const sequence = previousSequence + 1
     const sessionId = `prtower-${randomUUID()}`
-    const title = this.sessionTitleFor(task, settings, workspaceTitle, sequence)
+    let title = this.sessionTitleFor(task, settings, workspaceTitle, sequence)
     const presets = this.service('agentPresets')
     let scope = null
     let preset = null
@@ -818,7 +818,10 @@ export class PrTowerService {
       await this.applyRuntimePolicy(agent, task, settings)
       const titles = this.service('sessionTitle')
       if (titles && typeof titles.rename === 'function') {
-        try { titles.rename(agent.session, title) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
+        try {
+          const accepted = titles.rename(agent.session, title)
+          if (accepted && typeof accepted.title === 'string' && accepted.title) title = accepted.title
+        } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
       }
       const prompt = kind === 'initial'
         ? buildInitialPrompt(task, settings, {
@@ -1167,10 +1170,35 @@ export class PrTowerService {
       settings = this.store.snapshot().settings
     }
     const sessionRecord = this.store.snapshot().workspaceSessions?.[workspaceKeyFor(task)]
-    if (sessionRecord && sessionRecord.sessionId === task.currentSessionId && sessionRecord.title && agent.session && agent.session.title !== sessionRecord.title) {
+    if (sessionRecord && sessionRecord.sessionId === task.currentSessionId && sessionRecord.title && agent.session) {
       const titles = this.service('sessionTitle')
-      if (titles && typeof titles.rename === 'function') {
-        try { titles.rename(agent.session, sessionRecord.title) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
+      if (titles) {
+        try {
+          // DSH exposes a Session's title through the sessionTitle service, not as a Session field.
+          // Reading the projection prevents a rename/append on every scheduler pass.
+          let currentTitle
+          let readable = false
+          if (typeof titles.get === 'function') {
+            currentTitle = titles.get(agent.session)?.title
+            readable = true
+          } else if (Object.prototype.hasOwnProperty.call(agent.session, 'title')) {
+            currentTitle = agent.session.title
+            readable = true
+          }
+          if (readable && currentTitle !== sessionRecord.title && typeof titles.rename === 'function') {
+            const accepted = titles.rename(agent.session, sessionRecord.title)
+            const acceptedTitle = accepted && typeof accepted.title === 'string' && accepted.title ? accepted.title : sessionRecord.title
+            if (acceptedTitle !== sessionRecord.title) {
+              // DSH normalizes/truncates titles; persist the accepted value so normalization does not trigger a rename each tick.
+              await this.store.mutate(draft => {
+                const record = draft.workspaceSessions?.[workspaceKeyFor(task)]
+                if (!record || record.sessionId !== task.currentSessionId || record.title !== sessionRecord.title) return
+                record.title = acceptedTitle
+                record.updatedAt = nowIso(this.now())
+              })
+            }
+          }
+        } catch (error) { this.warn(`session title sync failed: ${safeMessage(error, 200)}`) }
       }
     }
     const effective = this.effectiveSettings(task, settings)
