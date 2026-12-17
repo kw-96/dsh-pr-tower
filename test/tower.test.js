@@ -3640,6 +3640,51 @@ test('a running task carried over from a workspace-root Session is handed off to
   }
 })
 
+test('legacy workspace-root Session migration is not blocked by the task handoff budget', async () => {
+  const { env, service } = await setup()
+  try {
+    await service.saveSettings({ maxRounds: 1, maxHandoffs: 0 })
+    await addWatch(service, env)
+    addPr(env, { number: 471, title: 'legacy running upgrade without handoff budget', mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    await service.startQueued()
+    const task = await waitFor(() => Object.values(service.store.snapshot().tasks).find(t => t.status === 'running' && t.currentSessionId), 2000, 'running task before legacy upgrade')
+    await waitFor(() => !service.runtime.activeStarts.has(task.id), 2000, 'running task start to settle')
+    const oldSessionId = task.currentSessionId
+    assert.ok(env.agents.get(oldSessionId))
+    assert.equal(task.handoffCount, 0)
+    assert.equal(task.maxHandoffs, 0, 'the task snapshot froze a zero handoff budget')
+
+    // Simulate the Host being upgraded while the old workspace-root Session is still running.
+    delete env.services.workingDirectory
+    await service.reconcileAll()
+    const migrated = service.store.snapshot().tasks[task.id]
+    assert.equal(migrated.status, 'running', 'safety migration must proceed even when no ordinary relay is allowed')
+    assert.equal(migrated.error, null)
+    assert.notEqual(migrated.currentSessionId, oldSessionId)
+    assert.equal(migrated.handoffCount, 1)
+    assert.equal(migrated.roundsUsed, 1)
+    assert.equal(env.agents.get(oldSessionId), undefined, 'the workspace-root Agent is disposed')
+    assert.equal(env.agents.created.length, 2)
+    assert.equal(env.agents.created[1].meta.cwd, task.worktreePath)
+    const newAgent = env.agents.get(migrated.currentSessionId)
+    assert.ok(newAgent)
+    assert.ok(newAgent.followups[0].content[0].text.includes(task.worktreePath))
+
+    // The bypass is scoped to the migration: an ordinary round-limit relay still respects maxHandoffs=0.
+    emitAssistant(newAgent, '本轮未完成。\nPR_TOWER_STATUS: CONTINUE\nPR_TOWER_SUMMARY: 尚未完成')
+    await service.reconcileAll()
+    const blocked = service.store.snapshot().tasks[task.id]
+    assert.equal(blocked.status, 'blocked')
+    assert.equal(blocked.handoffCount, 1)
+    assert.ok(blocked.summary.includes('已达到最大接力次数'))
+    assert.equal(env.agents.created.length, 2, 'no ordinary successor Session is created beyond the budget')
+  } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
 test('cleanup rejects linked worktree paths that resolve outside the managed root or redirect to another worktree', async () => {
   const { env, service } = await setup()
   const links = []

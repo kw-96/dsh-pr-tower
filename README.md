@@ -4,7 +4,7 @@
 
 **PR 防护塔**是 DeepSeek Harness（DSH）插件。它在后台监测你选定的 GitHub 仓库：一旦有新的 PR 合入，就在目标 DSH 工作区的**共享防护塔会话**中发起任务（同一工作区复用一个 DSH 会话处理多个 PR，每个 PR 仍使用独立的隔离 Git worktree 与任务分支），由配置的模型和推理强度驱动，按“代码库 → 静态检查 → 验证证据 → 少量文字规则 → 人工判断”的顺序完成审查、优化、修复与验证；共享会话累计达到 50 轮仍未完成当前任务时，自动新建下一个会话并携带交接摘要继续。
 
-> 当前版本：**0.3.1**，`engines.dsh` 声明范围为 **`>=0.1.7-rc.2 <0.4.0-0`**（基于旧版官方包 API 面核对）。**DSH 0.3.0-rc.2 是当前实机验证基线**；0.1.7-rc.2 至 0.2.x 为向后兼容模式，由 API 对照与单元测试覆盖，未逐版本实机验证，部署前请在目标 DSH 版本测试。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
+> 当前版本：**0.3.2**，`engines.dsh` 声明范围为 **`>=0.1.7-rc.2 <0.4.0-0`**（基于旧版官方包 API 面核对）。**DSH 0.3.0-rc.2 是当前实机验证基线**；0.1.7-rc.2 至 0.2.x 为向后兼容模式，由 API 对照与单元测试覆盖，未逐版本实机验证，部署前请在目标 DSH 版本测试。插件不修改 DSH 核心代码，装进 profile 后即作为一个独立 sidebar 面板工作。
 
 ![PR Tower icon](icon.svg)
 
@@ -48,8 +48,8 @@
 ### 方式二：从 DSH 插件市场或 GitHub 安装
 
 - **DSH 插件市场（dshmarket）**：安装 `dshmarket` 后，在市场的“发现”中搜索 **PR 防护塔** 或 `dsh-pr-tower`，按卡片提示安装。
-- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.3.1`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.3.1`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
-- **预构建包**：从 [GitHub Release v0.3.1](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.3.1/dsh-pr-tower-0.3.1.tgz) 下载 `dsh-pr-tower-0.3.1.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
+- **npm 包**：在 **Plugins → Add plugin** 中填入 `dsh-pr-tower@0.3.2`（或 `dsh-pr-tower` 获取最新版），或执行 `dsh plugin --profile <profile> add dsh-pr-tower@0.3.2`。npm 新包初发时同步可能有几分钟延迟；如遇镜像未同步可先用下面的预构建包。
+- **预构建包**：从 [GitHub Release v0.3.2](https://github.com/kw-96/dsh-pr-tower/releases/download/v0.3.2/dsh-pr-tower-0.3.2.tgz) 下载 `dsh-pr-tower-0.3.2.tgz`，在 **Plugins → Add plugin** 中填入该 `.tgz` 地址或本地路径，或执行 `dsh plugin --profile <profile> add <tgz 地址或路径>`。
 - **GitHub 源码**：仓库地址为 `https://github.com/kw-96/dsh-pr-tower`，可用 `dsh plugin --profile <profile> add github:kw-96/dsh-pr-tower` 安装（本插件零 npm 依赖、无需构建）。
 
 > **重要：请只在用于测试/运行的目标 DSH 实例上安装，不要在正在使用的其他桌面端 profile 上随意安装未经验证的插件。**
@@ -58,7 +58,7 @@
 
 1. **DSH `>=0.1.7-rc.2 <0.4.0-0`**（`engines.dsh` 声明范围；包含 0.1.7-rc.2 起的 0.1.x、全部 0.2.x、0.3.0-alpha/rc 与后续 0.3.x，不包含 0.4.0 及更早于 0.1.7-rc.2 的版本）。0.1.7-rc.2 起才具备本插件依赖的 `agents`、`workspaceRegistry`、`agentPresets`、`permissionPresets`、`sessionTitle`、`connection.fetch` 等 Host/Client 接口，因此没有照抄 `>=0.0.1-rc.1`。该范围按官方包 API 面核定；当前实机验证基线为 0.3.0-rc.2，旧版兼容路径未逐版本实机验证。
    - **DSH 0.2.1-alpha.2 及以上**：按当前接口预期保持原共享会话路径，包括同工作区共享会话、切换 worktree、跨任务累计轮次与接力（0.3.0-rc.2 实机验证；0.2.x 未逐版本实机验证）。
-   - **DSH 0.1.7-rc.2 至 0.2.1-alpha.1（旧版兼容模式，单元测试覆盖）**：这些版本还没有 `workingDirectory` 服务，Session 的 `header.cwd` 固定。插件会为每个任务新建独立 Session 并把 `cwd` 直接设为该任务的隔离 worktree，任务结束/重试仍可正常运行；因旧版 workspace 注册表只接受位于 workspace 根目录的 Session，旧版不会把该 Session 挂入 workspace 会话列表（`attachSession`），也不会跨任务复用共享会话或累计轮次。从更早插件版本遗留的运行中任务如仍指向 workspace 根目录 Session，协调时会取消旧 Agent 并迁移到隔离 worktree 的新 Session。模型目录 `modelController` / `agentDefaultModel` 为可选增强，缺失时沿用 DSH 默认模型。
+   - **DSH 0.1.7-rc.2 至 0.2.1-alpha.1（旧版兼容模式，单元测试覆盖）**：这些版本还没有 `workingDirectory` 服务，Session 的 `header.cwd` 固定。插件会为每个任务新建独立 Session 并把 `cwd` 直接设为该任务的隔离 worktree，任务结束/重试仍可正常运行；因旧版 workspace 注册表只接受位于 workspace 根目录的 Session，旧版不会把该 Session 挂入 workspace 会话列表（`attachSession`），也不会跨任务复用共享会话或累计轮次。从更早插件版本遗留的运行中任务如仍指向 workspace 根目录 Session，协调时会取消旧 Agent 并迁移到隔离 worktree 的新 Session（该安全迁移不受 `maxHandoffs` 接力额度限制，仍计入 `handoffCount`；普通轮次接力仍遵守预算）。模型目录 `modelController` / `agentDefaultModel` 为可选增强，缺失时沿用 DSH 默认模型。
    - 本包未声明 DSH peerDependencies；不同历史 DSH 版本的插件管理器对 `engines.dsh` / peerDependencies 的检查与拒绝行为不同，未在全部历史版本实机验证，安装时如遇兼容性判定请以目标版本实测为准。
 2. **宿主机已安装并登录 GitHub CLI**：
    ```sh
@@ -96,7 +96,7 @@
 | `autoMergeFixPr` | `false` | 自动合并修复 PR 的开关。开启后，任务完成并报告修复 PR 时自动把 Draft 标为 Ready、重新检查可合并状态并合并刚检查的 head；仅对开启后完成、且修复 PR 属于本任务仓库/分支/目标分支的任务生效，仍尊重分支保护与必需检查。冲突、GitHub 判定不可合并的落后分支在 `maxConflictRepairs` 预算内自动启动 Agent 冲突修复并重试合并，预算耗尽或关闭自动解决时停止自动重试并提示处理（后续 head 更新、可合并状态恢复或重新开启开关后恢复尝试）；归属不符、PR 不存在等确定性失败停止自动重试并提示处理；`mergeable=true` 的落后分支仍交由 GitHub 裁决；被分支保护阻塞或状态未决时按轮询重试。 |
 | `cleanupIgnoredArtifacts` | `false` | 合并后自动清理 worktree 时是否同时删除被 `.gitignore` 忽略的文件/目录（如 `node_modules`、构建产物，也可能包含 `.env`、本地笔记等）。默认 `false`：检测到任何 ignored 文件就保留整个 worktree 并显示原因；显式开启后才会连同 worktree 一并删除这些 ignored 文件，并重新尝试清理此前因 ignored 文件而保留的已合并任务。 |
 | `maxRounds` | `50` | 工作区共享会话的累计轮次上限；同一工作区的多个 PR 任务共用该计数，达到上限时新建下一个共享会话。若第 50 轮当前任务未完成则交接继续；若已完成则下一个任务使用新会话。修改后因与现有会话预算不一致，后续任务会新建会话。 |
-| `maxHandoffs` | `2` | 每个任务因共享会话到达轮次上限而创建的接力会话数上限（默认最多 2 次交接、共 3 个会话）；超过则任务转入“需人工”。 |
+| `maxHandoffs` | `2` | 每个任务因共享会话到达轮次上限而创建的接力会话数上限（默认最多 2 次交接、共 3 个会话）；超过则任务转入“需人工”。旧版 cwd 安全迁移不受此额度阻塞，但仍计入交接次数。 |
 | `maxConflictRepairs` | `2` | 自动合并遇到合并冲突或 `behind` 且不可合并时，最多自动启动多少次 Agent 冲突修复轮次；每次会在原有隔离 worktree/修复分支上整合目标分支、解决冲突、验证并普通 push 更新原修复 PR，随后自动重试合并。默认 2 次；设为 0 关闭自动冲突修复并沿用人工处理。耗尽后任务转为“需处理/合并受阻”并显示原因。 |
 | `maxConcurrentTasks` | `1` | 全局最大并发运行任务数（1–5）；同一工作区的任务始终串行复用同一个共享会话，不同工作区可并行。 |
 | `roundTimeoutMinutes` | `30` | 单轮超时；超时会被取消并标记失败，允许重试。 |

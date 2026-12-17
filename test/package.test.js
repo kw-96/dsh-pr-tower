@@ -7,7 +7,7 @@ const read = relative => readFileSync(new URL(relative, root), 'utf8')
 
 test('manifest declares the broad DSH compatibility range and package/docs statements stay aligned', () => {
   const pkg = JSON.parse(read('package.json'))
-  assert.equal(pkg.version, '0.3.1')
+  assert.equal(pkg.version, '0.3.2')
   assert.equal(pkg.engines.dsh, '>=0.1.7-rc.2 <0.4.0-0')
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0, 'the plugin remains zero-runtime-dependency')
   const readme = read('README.md')
