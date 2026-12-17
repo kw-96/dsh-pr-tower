@@ -209,3 +209,66 @@ test('task cards show manual merge errors alongside auto-merge errors and keep t
   assert.ok(offTexts.includes(t('tasks.autoMergeTerminalRetryableError').replace('{message}', autoError)), 'recoverable terminal error uses the switch-aware retry hint')
   assert.match(t('tasks.autoMergeTerminalRetryableError'), /开启自动合并时/)
 })
+
+test('task list status filters partition tasks and render only cards in the selected bucket', async () => {
+  const { render, localeDicts } = await bootClientWithHooks()
+  const t = key => localeDicts.zh[key] ?? key
+  const base = {
+    repo: 'kw-96/demo', mergeCommitSha: 'a'.repeat(40), mode: 'review-fix', roundsUsed: 1, maxRounds: 50,
+    handoffCount: 0, maxHandoffs: 2, createdAt: '2026-12-15T12:00:00.000Z', updatedAt: '2026-12-15T12:00:00.000Z',
+    fixPrUrl: null, sessionIds: [], currentSessionId: null, summary: '', error: null,
+    workspacePath: '/tmp/repo', worktreePath: '/tmp/wt',
+  }
+  const tasks = [
+    { ...base, id: 'queued-1', number: 1, title: 'ACTIVE_QUEUED', status: 'queued', phase: 'queued' },
+    { ...base, id: 'running-1', number: 2, title: 'ACTIVE_RUNNING', status: 'running', phase: 'running' },
+    { ...base, id: 'blocked-1', number: 3, title: 'ATTENTION_BLOCKED', status: 'blocked', phase: 'blocked' },
+    { ...base, id: 'error-1', number: 4, title: 'ATTENTION_ERROR', status: 'error', phase: 'error' },
+    { ...base, id: 'done-1', number: 5, title: 'DONE_ONLY', status: 'done', phase: 'done' },
+    { ...base, id: 'cancelled-1', number: 6, title: 'CANCELLED_ONLY', status: 'cancelled', phase: 'cancelled' },
+  ]
+  const snapshot = {
+    settings: { enabled: true, maxRounds: 50, maxHandoffs: 2, autoMergeFixPr: false },
+    watches: [], tasks, repos: { items: [], fetchedAt: '2026-12-15T12:00:00.000Z', error: null },
+    runtime: { githubAuth: { ready: true }, lastPollAt: '2026-12-15T12:00:00.000Z', polling: false },
+  }
+  const api = { call: async name => name === 'state' ? { ok: true, value: snapshot } : { ok: true, value: [] }, openSession: async () => true }
+  let tree = await render({ api, t })
+  findNodes(tree, node => node.props?.role === 'tab' && flattenText(node).join('').includes(t('tab.tasks')))[0].props.onClick()
+  tree = await render({ api, t })
+  const text = () => flattenText(tree).join(' ')
+  const expected = {
+    active: ['ACTIVE_QUEUED', 'ACTIVE_RUNNING'],
+    attention: ['ATTENTION_BLOCKED', 'ATTENTION_ERROR'],
+    done: ['DONE_ONLY'],
+    cancelled: ['CANCELLED_ONLY'],
+  }
+  const allTitles = [...Object.values(expected).flat()]
+  let groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+  assert.deepEqual(groups.map(group => group.props['data-status-group']), ['active', 'attention', 'done', 'cancelled'], 'all view renders one section per non-empty status group')
+  for (const group of groups) {
+    const bucket = group.props['data-status-group']
+    const groupText = flattenText(group).join(' ')
+    assert.ok(groupText.includes(t('tasks.filter.' + bucket)), `section heading for ${bucket}`)
+    for (const title of allTitles) {
+      assert.equal(groupText.includes(title), expected[bucket].includes(title), `${bucket} section contains only ${bucket} tasks`)
+    }
+  }
+  for (const title of ['ACTIVE_QUEUED', 'ACTIVE_RUNNING', 'ATTENTION_BLOCKED', 'ATTENTION_ERROR', 'DONE_ONLY', 'CANCELLED_ONLY']) {
+    assert.ok(text().includes(title), `all filter shows ${title}`)
+  }
+  const filterButton = filter => findNodes(tree, node => node.type === 'button' && node.props?.onClick && flattenText(node).join('').startsWith(t('tasks.filter.' + filter)))[0]
+  for (const [filter, visible] of Object.entries(expected)) {
+    const button = filterButton(filter)
+    assert.ok(button, `${filter} filter button exists`)
+    assert.equal(button.props['aria-pressed'], 'false')
+    button.props.onClick()
+    tree = await render({ api, t })
+    assert.equal(filterButton(filter).props['aria-pressed'], 'true', `${filter} chip is active`)
+    groups = findNodes(tree, node => node.props && node.props['data-status-group'])
+    assert.deepEqual(groups.map(group => group.props['data-status-group']), [filter], `${filter} filter shows only its section`)
+    for (const title of allTitles) {
+      assert.equal(text().includes(title), visible.includes(title), `${filter} filter visibility for ${title}`)
+    }
+  }
+})
