@@ -98,6 +98,19 @@ function classifyGhMergeMessage(error) {
   return null
 }
 
+/** Stable key for the DSH workspace that owns the shared Session. */
+function workspaceKeyFor(task) {
+  if (task && task.workspaceId) return `id:${task.workspaceId}`
+  const resolved = path.resolve(task?.workspacePath || '')
+  return `path:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`
+}
+
+function sameAgentOptions(left, right) {
+  const a = left && typeof left === 'object' ? left : {}
+  const b = right && typeof right === 'object' ? right : {}
+  return ['provider', 'model', 'reasoningEffort'].every(key => String(a[key] || '') === String(b[key] || ''))
+}
+
 function publicTask(task) {
   return {
     id: task.id,
@@ -184,7 +197,9 @@ export class PrTowerService {
       activeStarts: new Set(),
       processedIdle: new Map(),
       handles: new Map(),
+      handleOwners: new Map(),
       mergingTasks: new Set(),
+      busyWorkspaces: new Map(),
       autoMergeSweep: null,
       autoMergeRetryRequested: false,
       autoMergeAbort: new AbortController(),
@@ -257,15 +272,44 @@ export class PrTowerService {
   }
 
   /** Release the live Agent handle for one Session; persisted Session data remains readable and resumable. */
-  async disposeAgent(sessionId) {
-    if (!sessionId) return
+  async disposeAgent(sessionId, ownerTaskId = null) {
+    if (!sessionId) return false
+    if (ownerTaskId) {
+      const owner = this.runtime.handleOwners.get(sessionId)
+      if (owner && owner !== ownerTaskId) {
+        this.warn(`skip disposing session ${sessionId}: Agent belongs to task ${owner}, not ${ownerTaskId}`)
+        return false
+      }
+      const usedByOther = Object.values(this.store.snapshot().tasks).some(task => task.id !== ownerTaskId && task.status === 'running' && task.currentSessionId === sessionId)
+      if (usedByOther) {
+        this.warn(`skip disposing session ${sessionId}: still used by another running task`)
+        return false
+      }
+    }
     const handle = this.runtime.handles.get(sessionId)
     this.runtime.handles.delete(sessionId)
-    if (!handle) return
+    this.runtime.handleOwners.delete(sessionId)
+    if (!handle) return false
     try {
       await handle.dispose?.()
     } catch (error) {
       this.warn(`dispose session ${sessionId} failed: ${safeMessage(error, 200)}`)
+    }
+    return true
+  }
+
+  /** Keep a workspace busy (blocking new task promotion) until its current Agent handle is fully released. */
+  holdWorkspace(task) {
+    const key = task ? workspaceKeyFor(task) : null
+    if (!key) return () => {}
+    this.runtime.busyWorkspaces.set(key, (this.runtime.busyWorkspaces.get(key) || 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const remaining = (this.runtime.busyWorkspaces.get(key) || 1) - 1
+      if (remaining <= 0) this.runtime.busyWorkspaces.delete(key)
+      else this.runtime.busyWorkspaces.set(key, remaining)
     }
   }
 
@@ -588,14 +632,26 @@ export class PrTowerService {
     return options
   }
 
-  /** @param {any} task @param {any} settings */
-  titleFor(task, settings) {
-    const suffix = [
-      task.handoffCount > 0 ? ` · 接力 ${task.handoffCount}` : '',
-      task.retryCount > 0 ? ` · 重试 ${task.retryCount}` : '',
-    ].join('')
-    const shortRepo = String(task.repo || '').split('/').pop() || task.repo
-    return `${settings.titlePrefix || 'PR 防护塔'} · ${shortRepo}#${task.number}${suffix}`
+  /** @param {any} task @param {any} settings @param {string} workspaceTitle @param {number} sequence */
+  sessionTitleFor(task, settings, workspaceTitle, sequence) {
+    const label = workspaceTitle || path.basename(task.workspacePath || '') || String(task.repo || '').split('/').pop() || '工作区'
+    return `${settings.titlePrefix || 'PR 防护塔'} · ${label} · 会话 ${sequence}`
+  }
+
+  /**
+   * Whether an active workspace Session can serve the next task. Execution-identity settings
+   * (preset, resolved model/reasoning, auto-approve) and the round budget must match.
+   * Permissions and working directory are re-applied per task.
+   */
+  sessionMatchesTask(record, task, effective) {
+    if (!record || typeof record.sessionId !== 'string' || !record.sessionId) return false
+    const roundsUsed = Number(record.roundsUsed) || 0
+    const maxRounds = Number.isFinite(record.maxRounds) ? record.maxRounds : effective.maxRounds
+    if (roundsUsed >= maxRounds) return false
+    if (record.maxRounds !== effective.maxRounds) return false
+    if ((record.agentPreset || 'standard') !== (effective.agentPreset || 'standard')) return false
+    if ((record.autoApprove !== false) !== (effective.autoApprove !== false)) return false
+    return sameAgentOptions(record.agentOptions, this.resolveAgentOptions(effective))
   }
 
   /**
@@ -624,8 +680,23 @@ export class PrTowerService {
     }
   }
 
-  /** Create one Session for a task, attach it to the workspace, move it into the isolated worktree and start its first turn. */
-  async createSession(taskId, { kind = 'initial', handoffText = null, digest = null, reason } = {}) {
+  /**
+   * Create or reuse the DSH Session shared by a workspace. Each task still gets its own isolated
+   * worktree/branch; before starting a task the shared session is switched to that worktree.
+   * Sessions are reused until their cumulative rounds reach maxRounds, or when identity settings change.
+   */
+  async createSession(taskId, options = {}) {
+    const task = this.store.snapshot().tasks[taskId]
+    if (!task || task.status !== 'running') return null
+    const releaseWorkspace = this.holdWorkspace(task)
+    try {
+      return await this.createSessionInternal(taskId, options)
+    } finally {
+      releaseWorkspace()
+    }
+  }
+
+  async createSessionInternal(taskId, { kind = 'initial', handoffText = null, digest = null, reason, forceNew = false } = {}) {
     const state = this.store.snapshot()
     const task = state.tasks[taskId]
     if (!task || task.status !== 'running') return null
@@ -633,31 +704,113 @@ export class PrTowerService {
     const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
     const agents = this.service('agents')
     if (!agents || typeof agents.create !== 'function') throw new TowerError('DSH agents 服务不可用', 'PRTOWER_NO_AGENTS')
+    const workspaceKey = workspaceKeyFor(task)
+    const existing = state.workspaceSessions?.[workspaceKey] || null
+    const previousSequence = Number.isFinite(existing?.sequence) ? Number(existing.sequence) : 0
+    const workspaceTitle = workspace.title || existing?.workspaceTitle || path.basename(workspace.path || '') || String(task.repo || '').split('/').pop() || '工作区'
+    const resolvedAgentOptions = this.resolveAgentOptions(settings)
+    const presetName = settings.agentPreset || 'standard'
+    const autoApprove = settings.autoApprove !== false
+
+    const canReuse = !forceNew && (kind === 'initial' || kind === 'retry') && this.sessionMatchesTask(existing, task, settings)
+    if (canReuse) {
+      const sessionId = existing.sessionId
+      let agent = null
+      try {
+        agent = agents.get(sessionId) || null
+        if (agent) {
+          if (this.runtime.handles.has(sessionId)) this.runtime.handleOwners.set(sessionId, taskId)
+          await this.applyRuntimePolicy(agent, task, settings)
+        } else agent = await this.resumeAgentWith(sessionId, task, settings)
+      } catch (error) {
+        this.warn(`could not reuse workspace session ${sessionId}; creating a new one: ${safeMessage(error, 300)}`)
+        await this.disposeAgent(sessionId, taskId)
+        agent = null
+      }
+      if (agent) {
+        const live = this.store.snapshot().tasks[taskId]
+        if (!live || live.status !== 'running') {
+          await this.disposeAgent(sessionId, taskId)
+          return null
+        }
+        const roundNumber = (Number(existing.roundsUsed) || 0) + 1
+        const prompt = kind === 'retry'
+          ? buildSuccessorPrompt(task, settings, handoffText, digest, { reason: 'retry', reusedSession: true, round: roundNumber })
+          : buildInitialPrompt(task, settings, {
+              workspacePath: workspace.path,
+              sessionNumber: task.handoffCount + 1,
+              round: roundNumber,
+              reusedSession: true,
+              workspaceSessionSequence: existing.sequence || 1,
+            })
+        let applied = false
+        try {
+          agent.followup(makeUserMessage(prompt))
+          const roundStartedEventCount = typeof agent.session?.snapshotEvents === 'function'
+            ? agent.session.snapshotEvents().length
+            : 0
+          const at = nowIso(this.now())
+          await this.store.mutate(draft => {
+            const current = draft.tasks[taskId]
+            if (!current || current.status !== 'running') return
+            const record = draft.workspaceSessions?.[workspaceKey]
+            if (!record || record.sessionId !== sessionId) return
+            applied = true
+            current.sessionIds = [...new Set([...(current.sessionIds || []), sessionId])]
+            current.currentSessionId = sessionId
+            current.roundsUsed = roundNumber
+            current.roundStartedAt = at
+            current.roundStartedEventCount = roundStartedEventCount
+            current.phase = 'running'
+            current.updatedAt = at
+            current.pendingKind = 'initial'
+            current.lastStatus = 'running'
+            current.error = null
+            record.roundsUsed = roundNumber
+            record.lastTaskId = taskId
+            record.updatedAt = at
+          })
+        } finally {
+          if (!applied) await this.disposeAgent(sessionId, taskId)
+        }
+        if (applied) {
+          this.info(`reused workspace session ${sessionId} for task ${taskId} at round ${roundNumber}/${existing.maxRounds}`)
+          return { agent, sessionId, reused: true, round: roundNumber }
+        }
+        return null
+      }
+    }
+
+    // Fresh workspace Session: first task, rotation after maxRounds, identity-setting change, or recovery.
+    // Dispose the previous active Agent first; keep its record until the new Session is committed so a
+    // failed creation does not lose the workspace sequence/title history.
+    if (existing) await this.disposeAgent(existing.sessionId, taskId)
+    const sequence = previousSequence + 1
+    const sessionId = `prtower-${randomUUID()}`
+    const title = this.sessionTitleFor(task, settings, workspaceTitle, sequence)
     const presets = this.service('agentPresets')
     let scope = null
     let preset = null
     let handle = null
-    let sessionId = null
     let attached = false
     try {
       if (presets && typeof presets.resolve === 'function') {
-        preset = await presets.resolve(settings.agentPreset || 'standard')
+        preset = await presets.resolve(presetName)
         if (typeof presets.acquireScope === 'function') scope = await presets.acquireScope(preset.id)
       }
-      sessionId = `prtower-${randomUUID()}`
-      const agentOptions = this.resolveAgentOptions(settings)
       handle = await agents.create({
         sessionId,
         meta: {
           cwd: workspace.path,
           ...(preset ? { agentPreset: preset.id } : {}),
         },
-        agentOptions,
+        agentOptions: resolvedAgentOptions,
         setup: async (agentCtx) => {
           if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
         },
       })
       this.runtime.handles.set(sessionId, handle)
+      this.runtime.handleOwners.set(sessionId, taskId)
       const agent = handle.agent
       if (!agent) throw new TowerError('DSH 没有返回 Agent', 'PRTOWER_NO_AGENT')
       await workspace.attachSession(sessionId)
@@ -665,47 +818,81 @@ export class PrTowerService {
       await this.applyRuntimePolicy(agent, task, settings)
       const titles = this.service('sessionTitle')
       if (titles && typeof titles.rename === 'function') {
-        try { titles.rename(agent.session, this.titleFor(task, settings)) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
+        try { titles.rename(agent.session, title) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
       }
       const prompt = kind === 'initial'
-        ? buildInitialPrompt(task, settings, { workspacePath: workspace.path, sessionNumber: task.handoffCount + 1 })
+        ? buildInitialPrompt(task, settings, {
+            workspacePath: workspace.path,
+            sessionNumber: task.handoffCount + 1,
+            round: 1,
+            reusedSession: false,
+            workspaceSessionSequence: sequence,
+          })
         : buildSuccessorPrompt(task, settings, handoffText, digest, { reason: reason || (kind === 'retry' ? 'retry' : 'round-limit') })
       const live = this.store.snapshot().tasks[taskId]
       if (!live || live.status !== 'running') {
         // The task was cancelled while its Session was being created.
         if (attached) { try { await workspace.detachSession(sessionId) } catch { /* best effort */ } }
         this.runtime.handles.delete(sessionId)
+        this.runtime.handleOwners.delete(sessionId)
         try { await handle.dispose?.() } catch { /* best effort */ }
         return null
       }
-      agent.followup(makeUserMessage(prompt))
-      const roundStartedEventCount = typeof agent.session?.snapshotEvents === 'function'
-        ? agent.session.snapshotEvents().length
-        : 0
-      const at = nowIso(this.now())
-      await this.store.mutate(draft => {
-        const current = draft.tasks[taskId]
-        if (!current || current.status !== 'running') return
-        current.sessionIds = [...(current.sessionIds || []), sessionId]
-        current.currentSessionId = sessionId
-        current.roundsUsed = 1
-        current.roundStartedAt = at
-        current.roundStartedEventCount = roundStartedEventCount
-        current.phase = 'running'
-        current.updatedAt = at
-        current.pendingKind = 'initial'
-        current.lastStatus = 'running'
-        current.error = null
-      })
-      return { agent, sessionId }
+      let applied = false
+      try {
+        agent.followup(makeUserMessage(prompt))
+        const roundStartedEventCount = typeof agent.session?.snapshotEvents === 'function'
+          ? agent.session.snapshotEvents().length
+          : 0
+        const at = nowIso(this.now())
+        await this.store.mutate(draft => {
+          const current = draft.tasks[taskId]
+          if (!current || current.status !== 'running') return
+          applied = true
+          draft.workspaceSessions[workspaceKey] = {
+            key: workspaceKey,
+            workspaceId: workspace.id || current.workspaceId || '',
+            workspacePath: workspace.path || current.workspacePath || '',
+            workspaceTitle,
+            sessionId,
+            sequence,
+            roundsUsed: 1,
+            maxRounds: settings.maxRounds,
+            agentPreset: presetName,
+            agentOptions: resolvedAgentOptions,
+            autoApprove,
+            title,
+            createdAt: at,
+            updatedAt: at,
+            lastTaskId: taskId,
+          }
+          current.sessionIds = [...new Set([...(current.sessionIds || []), sessionId])]
+          current.currentSessionId = sessionId
+          current.roundsUsed = 1
+          current.roundStartedAt = at
+          current.roundStartedEventCount = roundStartedEventCount
+          current.phase = 'running'
+          current.updatedAt = at
+          current.pendingKind = 'initial'
+          current.lastStatus = 'running'
+          current.error = null
+        })
+      } finally {
+        if (!applied) {
+          if (attached) { try { await workspace.detachSession(sessionId) } catch { /* best effort */ } }
+          this.runtime.handles.delete(sessionId)
+          this.runtime.handleOwners.delete(sessionId)
+          try { await handle.dispose?.() } catch { /* best effort */ }
+        }
+      }
+      if (!applied) return null
+      this.info(`created workspace session ${sessionId} for task ${taskId} (sequence ${sequence})`)
+      return { agent, sessionId, reused: false, round: 1 }
     } catch (error) {
-      if (sessionId) this.runtime.handles.delete(sessionId)
-      if (attached && sessionId) {
-        try { await workspace.detachSession(sessionId) } catch { /* best effort */ }
-      }
-      if (handle && typeof handle.dispose === 'function') {
-        try { await handle.dispose() } catch { /* best effort */ }
-      }
+      this.runtime.handles.delete(sessionId)
+      this.runtime.handleOwners.delete(sessionId)
+      if (attached) { try { await workspace.detachSession(sessionId) } catch { /* best effort */ } }
+      if (handle && typeof handle.dispose === 'function') { try { await handle.dispose() } catch { /* best effort */ } }
       throw error
     } finally {
       await disposeAsync(scope)
@@ -774,11 +961,17 @@ export class PrTowerService {
     const settings = state.settings
     if (!settings.enabled) return
     const tasks = Object.values(state.tasks)
-    const active = tasks.filter(t => t.status === 'running').length
-    const slots = settings.maxConcurrentTasks - active
+    const running = tasks.filter(t => t.status === 'running')
+    const slots = settings.maxConcurrentTasks - running.length
     if (slots <= 0) return
     const queued = tasks.filter(t => t.status === 'queued').sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
-    for (const candidate of queued.slice(0, slots)) {
+    const busyWorkspaces = new Set(running.map(task => workspaceKeyFor(task)))
+    for (const key of this.runtime.busyWorkspaces.keys()) busyWorkspaces.add(key)
+    let launched = 0
+    for (const candidate of queued) {
+      if (launched >= slots) break
+      const workspaceKey = workspaceKeyFor(candidate)
+      if (busyWorkspaces.has(workspaceKey)) continue
       let kind = null
       try {
         kind = await this.store.mutate(draft => {
@@ -798,6 +991,8 @@ export class PrTowerService {
         continue
       }
       if (!kind) continue
+      busyWorkspaces.add(workspaceKey)
+      launched += 1
       this.runtime.activeStarts.add(candidate.id)
       void this.runTaskStart(candidate.id, kind)
         .catch(error => this.warn(`start task ${candidate.id} failed: ${safeMessage(error)}`))
@@ -819,6 +1014,11 @@ export class PrTowerService {
 
   /** Resume an Agent on a persisted session after a Host restart / plugin reload. */
   async resumeAgent(task, settings) {
+    return this.resumeAgentWith(task.currentSessionId, task, settings)
+  }
+
+  /** Resume an existing workspace-scoped Session by id, re-apply the current task's runtime policy and track its handle. */
+  async resumeAgentWith(sessionId, task, settings) {
     const effective = this.effectiveSettings(task, settings)
     const agents = this.service('agents')
     if (!agents || typeof agents.resume !== 'function') throw new TowerError('DSH agents.resume 不可用', 'PRTOWER_NO_RESUME')
@@ -832,18 +1032,22 @@ export class PrTowerService {
         if (typeof presets.acquireScope === 'function') scope = await presets.acquireScope(preset.id)
       }
       handle = await agents.resume({
-        resumeSessionId: task.currentSessionId,
+        resumeSessionId: sessionId,
         agentOptions: this.resolveAgentOptions(effective),
         setup: async (agentCtx) => {
           if (presets && preset && typeof presets.mount === 'function') await presets.mount(agentCtx, preset.id)
         },
       })
-      this.runtime.handles.set(task.currentSessionId, handle)
+      this.runtime.handles.set(sessionId, handle)
+      this.runtime.handleOwners.set(sessionId, task.id)
       const agent = handle.agent
       await this.applyRuntimePolicy(agent, task, effective)
       return agent
     } catch (error) {
-      if (task.currentSessionId) this.runtime.handles.delete(task.currentSessionId)
+      if (sessionId) {
+        this.runtime.handles.delete(sessionId)
+        this.runtime.handleOwners.delete(sessionId)
+      }
       if (handle && typeof handle.dispose === 'function') {
         try { await handle.dispose() } catch { /* best effort */ }
       }
@@ -851,6 +1055,67 @@ export class PrTowerService {
     } finally {
       await disposeAsync(scope)
     }
+  }
+
+  /** Ensure a running task is represented by an active workspace Session record (also adopts tasks after upgrade/restart). */
+  async adoptRunningTaskSession(taskId) {
+    const state = this.store.snapshot()
+    const task = state.tasks[taskId]
+    if (!task || task.status !== 'running' || !task.currentSessionId) return
+    const effective = this.effectiveSettings(task, state.settings)
+    const key = workspaceKeyFor(task)
+    const existing = state.workspaceSessions?.[key]
+    if (existing && existing.sessionId === task.currentSessionId) {
+      const roundsUsed = Math.max(Number(existing.roundsUsed) || 0, Number(task.roundsUsed) || 0, 1)
+      if (roundsUsed !== existing.roundsUsed || existing.lastTaskId !== taskId) {
+        await this.store.mutate(draft => {
+          const record = draft.workspaceSessions?.[key]
+          if (!record || record.sessionId !== task.currentSessionId) return
+          record.roundsUsed = Math.max(Number(record.roundsUsed) || 0, roundsUsed)
+          record.lastTaskId = taskId
+          record.updatedAt = nowIso(this.now())
+        })
+      }
+      return
+    }
+    // Legacy states (0.1.8 and earlier) could run several tasks in one workspace at once, each with
+    // its own Session. If the active record currently belongs to another running task, leave both
+    // sessions alone; this task keeps running on its own id and is adopted after it becomes the sole
+    // running task in the workspace.
+    if (existing && existing.sessionId !== task.currentSessionId
+      && Object.values(state.tasks).some(other => other.id !== taskId && other.status === 'running' && other.currentSessionId === existing.sessionId)) {
+      return
+    }
+    const at = nowIso(this.now())
+    const workspaceTitle = existing?.workspaceTitle || path.basename(task.workspacePath || '') || String(task.repo || '').split('/').pop() || '工作区'
+    const sequence = existing?.sequence || 1
+    const agentOptions = this.resolveAgentOptions(effective)
+    const presetName = task.agentPreset || effective.agentPreset || 'standard'
+    const autoApprove = task.autoApprove !== undefined ? task.autoApprove !== false : effective.autoApprove !== false
+    const title = existing?.title || this.sessionTitleFor(task, effective, workspaceTitle, sequence)
+    await this.store.mutate(draft => {
+      const current = draft.tasks[taskId]
+      if (!current || current.status !== 'running' || current.currentSessionId !== task.currentSessionId) return
+      const previous = draft.workspaceSessions?.[key]
+      draft.workspaceSessions[key] = {
+        key,
+        workspaceId: current.workspaceId || '',
+        workspacePath: current.workspacePath || '',
+        workspaceTitle: previous?.workspaceTitle || workspaceTitle,
+        sessionId: current.currentSessionId,
+        sequence: previous?.sequence || sequence,
+        roundsUsed: Math.max(Number(current.roundsUsed) || 0, 1),
+        maxRounds: Number.isFinite(current.maxRounds) ? current.maxRounds : effective.maxRounds,
+        agentPreset: presetName,
+        agentOptions,
+        autoApprove,
+        title,
+        createdAt: at,
+        updatedAt: at,
+        lastTaskId: taskId,
+      }
+    })
+    if (existing && existing.sessionId !== task.currentSessionId) await this.disposeAgent(existing.sessionId, taskId)
   }
 
   /** Inspect one running task and either wait, continue it, finish it, or hand it off. */
@@ -874,7 +1139,11 @@ export class PrTowerService {
       if (requeued) this.warn(`task ${taskId} had no Session after an interruption; requeued it`)
       return
     }
-    let settings = state.settings
+    await this.adoptRunningTaskSession(taskId)
+    const adopted = this.store.snapshot()
+    task = adopted.tasks[taskId]
+    if (!task || task.status !== 'running') return
+    let settings = adopted.settings
     const agents = this.service('agents')
     if (!agents || typeof agents.get !== 'function') return
     let agent = agents.get(task.currentSessionId)
@@ -891,11 +1160,18 @@ export class PrTowerService {
       // Cancellation or retry may have happened while resumeAgent was awaiting the Host.
       const fresh = this.store.snapshot().tasks[taskId]
       if (!fresh || fresh.status !== 'running' || fresh.currentSessionId !== expectedSessionId) {
-        await this.disposeAgent(expectedSessionId)
+        await this.disposeAgent(expectedSessionId, taskId)
         return
       }
       task = fresh
       settings = this.store.snapshot().settings
+    }
+    const sessionRecord = this.store.snapshot().workspaceSessions?.[workspaceKeyFor(task)]
+    if (sessionRecord && sessionRecord.sessionId === task.currentSessionId && sessionRecord.title && agent.session && agent.session.title !== sessionRecord.title) {
+      const titles = this.service('sessionTitle')
+      if (titles && typeof titles.rename === 'function') {
+        try { titles.rename(agent.session, sessionRecord.title) } catch (error) { this.warn(`rename failed: ${safeMessage(error, 200)}`) }
+      }
     }
     const effective = this.effectiveSettings(task, settings)
     const now = this.now()
@@ -957,54 +1233,73 @@ export class PrTowerService {
       current.lastSummary = parsed.summary || current.lastSummary || ''
       current.lastAssistantText = truncate(lastText, 6000)
       if (parsed.fixPrUrl) current.fixPrUrl = parsed.fixPrUrl
+      const sessionKey = workspaceKeyFor(current)
+      const sessionRecord = draft.workspaceSessions?.[sessionKey]
+      if (sessionRecord && sessionRecord.sessionId === current.currentSessionId) {
+        sessionRecord.roundsUsed = Math.max(Number(sessionRecord.roundsUsed) || 0, nextRound)
+        sessionRecord.lastTaskId = taskId
+        sessionRecord.updatedAt = at
+      }
     })
   }
 
   async finishTask(taskId, status, summary, fixPrUrl) {
     const at = nowIso(this.now())
-    const sessionId = this.store.snapshot().tasks[taskId]?.currentSessionId
-    let changed = false
-    await this.store.mutate(draft => {
-      const task = draft.tasks[taskId]
-      if (!task || task.status !== 'running') return
-      changed = true
-      task.status = status
-      task.phase = status === 'done' ? 'done' : 'blocked'
-      task.summary = truncate(summary || '', 8000)
-      task.lastSummary = truncate(summary || task.lastSummary || '', 1000)
-      task.error = null
-      task.finishedAt = at
-      task.updatedAt = at
-      if (fixPrUrl) task.fixPrUrl = fixPrUrl
-      if (status === 'done' && task.fixPrUrl && task.mode !== 'review' && task.fixBranch && task.baseBranch
-        && draft.settings.enabled && draft.settings.autoMergeFixPr && !task.autoMergeRequestedAt) {
-        task.autoMergeRequestedAt = at
-        task.autoMergeError = null
-        task.autoMergeErrorCode = null
-        task.autoMergeTerminal = false
-        task.autoMergeTerminalHeadSha = null
-      }
-    })
-    if (changed) await this.disposeAgent(sessionId)
-    this.info(`task ${taskId} ${status}`)
+    const taskBefore = this.store.snapshot().tasks[taskId]
+    const sessionId = taskBefore?.currentSessionId
+    const releaseWorkspace = this.holdWorkspace(taskBefore)
+    try {
+      let changed = false
+      await this.store.mutate(draft => {
+        const task = draft.tasks[taskId]
+        if (!task || task.status !== 'running') return
+        changed = true
+        task.status = status
+        task.phase = status === 'done' ? 'done' : 'blocked'
+        task.summary = truncate(summary || '', 8000)
+        task.lastSummary = truncate(summary || task.lastSummary || '', 1000)
+        task.error = null
+        task.finishedAt = at
+        task.updatedAt = at
+        if (fixPrUrl) task.fixPrUrl = fixPrUrl
+        if (status === 'done' && task.fixPrUrl && task.mode !== 'review' && task.fixBranch && task.baseBranch
+          && draft.settings.enabled && draft.settings.autoMergeFixPr && !task.autoMergeRequestedAt) {
+          task.autoMergeRequestedAt = at
+          task.autoMergeError = null
+          task.autoMergeErrorCode = null
+          task.autoMergeTerminal = false
+          task.autoMergeTerminalHeadSha = null
+        }
+      })
+      if (changed) await this.disposeAgent(sessionId, taskId)
+      this.info(`task ${taskId} ${status}`)
+    } finally {
+      releaseWorkspace()
+    }
   }
 
   async failTask(taskId, message) {
     const at = nowIso(this.now())
-    const sessionId = this.store.snapshot().tasks[taskId]?.currentSessionId
-    let changed = false
-    await this.store.mutate(draft => {
-      const task = draft.tasks[taskId]
-      if (!task || task.status !== 'running') return
-      changed = true
-      task.status = 'error'
-      task.phase = 'error'
-      task.error = truncate(message || '未知错误', 2000)
-      task.finishedAt = at
-      task.updatedAt = at
-    })
-    if (changed) await this.disposeAgent(sessionId)
-    this.warn(`task ${taskId} failed: ${truncate(message, 500)}`)
+    const taskBefore = this.store.snapshot().tasks[taskId]
+    const sessionId = taskBefore?.currentSessionId
+    const releaseWorkspace = this.holdWorkspace(taskBefore)
+    try {
+      let changed = false
+      await this.store.mutate(draft => {
+        const task = draft.tasks[taskId]
+        if (!task || task.status !== 'running') return
+        changed = true
+        task.status = 'error'
+        task.phase = 'error'
+        task.error = truncate(message || '未知错误', 2000)
+        task.finishedAt = at
+        task.updatedAt = at
+      })
+      if (changed) await this.disposeAgent(sessionId, taskId)
+      this.warn(`task ${taskId} failed: ${truncate(message, 500)}`)
+    } finally {
+      releaseWorkspace()
+    }
   }
 
   /** Create a successor Session after 50 rounds (or after a lost session), carrying a handoff summary. */
@@ -1056,9 +1351,10 @@ export class PrTowerService {
         handoffText: recordText,
         digest,
         reason: options.recoveryError ? 'recovery' : 'round-limit',
+        forceNew: true,
       })
       if (created) this.info(`task ${taskId} handed off to session ${created.sessionId}`)
-      if (created && oldSessionId && oldSessionId !== created.sessionId) await this.disposeAgent(oldSessionId)
+      if (created && oldSessionId && oldSessionId !== created.sessionId) await this.disposeAgent(oldSessionId, taskId)
     } catch (error) {
       await this.failTask(taskId, `创建接力会话失败：${safeMessage(error, 800)}`)
     }
@@ -1071,28 +1367,33 @@ export class PrTowerService {
     if (task.status !== 'running' && task.status !== 'queued') return { cancelled: false }
     const at = nowIso(this.now())
     const oldSessionId = task.currentSessionId || null
-    let changed = false
-    await this.store.mutate(draft => {
-      const current = draft.tasks[taskId]
-      if (!current || (current.status !== 'running' && current.status !== 'queued')) return
-      changed = true
-      current.status = 'cancelled'
-      current.phase = 'cancelled'
-      current.error = null
-      current.summary = '用户已取消'
-      current.finishedAt = at
-      current.updatedAt = at
-    })
-    if (!changed) return { cancelled: false }
-    if (oldSessionId) {
-      const agent = this.service('agents')?.get?.(oldSessionId)
-      if (agent && typeof agent.cancel === 'function') {
-        try { agent.cancel({ kind: 'user' }) } catch (error) { this.warn(`cancel agent failed: ${safeMessage(error, 200)}`) }
+    const releaseWorkspace = this.holdWorkspace(task)
+    try {
+      let changed = false
+      await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current || (current.status !== 'running' && current.status !== 'queued')) return
+        changed = true
+        current.status = 'cancelled'
+        current.phase = 'cancelled'
+        current.error = null
+        current.summary = '用户已取消'
+        current.finishedAt = at
+        current.updatedAt = at
+      })
+      if (!changed) return { cancelled: false }
+      if (oldSessionId) {
+        const agent = this.service('agents')?.get?.(oldSessionId)
+        if (agent && typeof agent.cancel === 'function') {
+          try { agent.cancel({ kind: 'user' }) } catch (error) { this.warn(`cancel agent failed: ${safeMessage(error, 200)}`) }
+        }
+        await this.disposeAgent(oldSessionId, taskId)
       }
-      await this.disposeAgent(oldSessionId)
+      this.runtime.processedIdle.delete(taskId)
+      return { cancelled: true }
+    } finally {
+      releaseWorkspace()
     }
-    this.runtime.processedIdle.delete(taskId)
-    return { cancelled: true }
   }
 
   async retryTask(taskId) {
@@ -1102,25 +1403,30 @@ export class PrTowerService {
     if (!RETRYABLE.has(task.status)) throw new TowerError('只有失败、阻塞或已取消的任务可以重试', 'PRTOWER_NOT_RETRYABLE')
     const at = nowIso(this.now())
     const oldSessionId = task.currentSessionId || null
-    await this.store.mutate(draft => {
-      const current = draft.tasks[taskId]
-      if (!current || !RETRYABLE.has(current.status)) return
-      current.status = 'queued'
-      current.phase = 'queued'
-      current.error = null
-      current.summary = ''
-      current.finishedAt = null
-      current.currentSessionId = null
-      current.roundsUsed = 0
-      current.roundStartedAt = null
-      current.roundStartedEventCount = 0
-      current.pendingKind = 'retry'
-      current.retryCount = (current.retryCount || 0) + 1
-      current.updatedAt = at
-    })
-    if (oldSessionId) await this.disposeAgent(oldSessionId)
-    this.runtime.processedIdle.delete(taskId)
-    return { retried: true }
+    const releaseWorkspace = this.holdWorkspace(task)
+    try {
+      await this.store.mutate(draft => {
+        const current = draft.tasks[taskId]
+        if (!current || !RETRYABLE.has(current.status)) return
+        current.status = 'queued'
+        current.phase = 'queued'
+        current.error = null
+        current.summary = ''
+        current.finishedAt = null
+        current.currentSessionId = null
+        current.roundsUsed = 0
+        current.roundStartedAt = null
+        current.roundStartedEventCount = 0
+        current.pendingKind = 'retry'
+        current.retryCount = (current.retryCount || 0) + 1
+        current.updatedAt = at
+      })
+      if (oldSessionId) await this.disposeAgent(oldSessionId, taskId)
+      this.runtime.processedIdle.delete(taskId)
+      return { retried: true }
+    } finally {
+      releaseWorkspace()
+    }
   }
 
   /** Persist the merged state reported by GitHub on the task. */

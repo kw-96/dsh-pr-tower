@@ -52,6 +52,7 @@ export function createDefaultState() {
     settings: { ...DEFAULT_SETTINGS },
     watches: [],
     tasks: {},
+    workspaceSessions: {},
     dismissed: {},
     cache: {
       repos: { fetchedAt: null, items: [], error: null },
@@ -185,6 +186,30 @@ export function normalizeState(raw) {
         retryCount: Number.isFinite(task.retryCount) ? task.retryCount : 0,
         pendingKind: task.pendingKind === 'retry' ? 'retry' : 'initial',
         // A task marked running in a previous Host process has no live driver here; resume it on the next tick.
+      }
+    }
+  }
+  if (isRecord(raw.workspaceSessions)) {
+    for (const [key, record] of Object.entries(raw.workspaceSessions)) {
+      if (!isRecord(record) || typeof record.sessionId !== 'string' || !record.sessionId) continue
+      if (typeof record.workspacePath !== 'string' || !record.workspacePath) continue
+      const maxRounds = Number.isSafeInteger(record.maxRounds) && record.maxRounds > 0 ? record.maxRounds : DEFAULT_SETTINGS.maxRounds
+      state.workspaceSessions[key] = {
+        key,
+        workspaceId: typeof record.workspaceId === 'string' ? record.workspaceId : '',
+        workspacePath: record.workspacePath,
+        workspaceTitle: typeof record.workspaceTitle === 'string' ? record.workspaceTitle : '',
+        sessionId: record.sessionId,
+        sequence: Number.isSafeInteger(record.sequence) && record.sequence > 0 ? record.sequence : 1,
+        roundsUsed: Number.isFinite(record.roundsUsed) && record.roundsUsed >= 0 ? Math.floor(record.roundsUsed) : 0,
+        maxRounds,
+        agentPreset: typeof record.agentPreset === 'string' && record.agentPreset ? record.agentPreset : 'standard',
+        agentOptions: isRecord(record.agentOptions) ? record.agentOptions : {},
+        autoApprove: record.autoApprove !== false,
+        title: typeof record.title === 'string' ? record.title : '',
+        createdAt: typeof record.createdAt === 'string' ? record.createdAt : nowIso(),
+        updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : nowIso(),
+        lastTaskId: typeof record.lastTaskId === 'string' ? record.lastTaskId : null,
       }
     }
   }
