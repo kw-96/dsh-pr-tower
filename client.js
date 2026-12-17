@@ -496,6 +496,11 @@ window.__ModuleLoader__.load({
 .prt-chip:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary)}
 .prt-chip--active{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 38%,transparent);color:var(--dsw-alias-brand-primary)}
 .prt-chip .prt-count{background:var(--dsw-alias-bg-layer-2)}
+.prt-taskGroups{display:flex;flex-direction:column;gap:18px}
+.prt-taskGroup{display:flex;flex-direction:column;gap:10px}
+.prt-taskGroupHead{display:flex;align-items:center;gap:8px;padding:0 2px}
+.prt-taskGroupTitle{font-size:12px;font-weight:700;color:var(--dsw-alias-label-secondary);letter-spacing:.02em}
+.prt-taskGroupList .prt-card:last-child{margin-bottom:0}
 .prt-taskSearch{display:flex;gap:6px;align-items:center;flex:1 1 280px;max-width:460px;min-width:220px}
 .prt-taskSearch .prt-input{flex:1;min-width:0}
 .prt-repoOptDesc{font-size:11px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1159,6 +1164,9 @@ window.__ModuleLoader__.load({
           ].join(' ').toLowerCase()
           return terms.every(term => haystack.includes(term))
         })
+        const groups = ['active', 'attention', 'done', 'cancelled']
+          .map(bucket => ({ bucket, items: filtered.filter(task => bucketOf(task.status) === bucket) }))
+          .filter(group => group.items.length > 0)
         return h('div', null,
           h('div', { className: 'prt-taskTools' },
             h('div', { className: 'prt-filterRow', role: 'group', 'aria-label': t('tab.tasks') },
@@ -1178,7 +1186,12 @@ window.__ModuleLoader__.load({
               h('p', { className: 'prt-emptyText' }, t('tasks.noMatchHint')),
               h('div', { className: 'prt-row', style: { justifyContent: 'center', marginTop: '14px' } },
                 h('button', { type: 'button', className: 'prt-btn', onClick: () => { setTaskFilter('all'); setTaskQuery('') } }, t('tasks.clearFilters'))))
-            : filtered.map(publicTaskCard))
+            : h('div', { className: 'prt-taskGroups' },
+              groups.map(group => h('div', { key: group.bucket, className: 'prt-taskGroup', 'data-status-group': group.bucket },
+                h('div', { className: 'prt-taskGroupHead' },
+                  h('div', { className: 'prt-taskGroupTitle', role: 'heading', 'aria-level': '3' }, t('tasks.filter.' + group.bucket)),
+                  h('span', { className: 'prt-count' }, String(group.items.length))),
+                h('div', { className: 'prt-taskGroupList' }, group.items.map(publicTaskCard))))))
       }
 
       const renderSettings = () => {

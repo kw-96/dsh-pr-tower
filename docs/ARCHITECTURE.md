@@ -63,7 +63,7 @@
 
 ### Client 交互约定（0.1.3）
 
-- 任务页签先按状态分组（active = queued/running；attention = blocked/error；done；cancelled），提供分组计数筛选与多关键词 AND 搜索；筛选结果为空时显示清除筛选入口。
+- 任务页签按真实状态把卡片分组渲染为独立 section（active = queued/running；attention = blocked/error；done；cancelled），每组有标题与卡片数量；筛选 chip 只保留对应分组，配合多关键词 AND 搜索；筛选结果为空时显示清除筛选入口。客户端测试覆盖混合状态任务的分组归属、顺序、数量与逐项筛选可见性。
 - 时间戳统一由 `relativeTime()` 渲染为相对时间，并通过 `title` 提供完整本地时间；路径由 `shortPath()` 省略为最后两级并在 `title` 保留原路径。
 - 所有确认操作由 `confirmState` 驱动同一个 `role="alertdialog"`、`aria-modal="true"` 的居中模态框；遮罩点击与 Esc 取消，初始焦点在取消按钮。设置页通过归一化比较 `draft` 与已保存 `settings` 得到 `settingsDirty`；未保存时页脚显示警告并启用保存，带脏状态切换页签需经过确认（继续编辑 / 放弃并离开）。
 - 添加仓库表单禁用已监控仓库、显示已选择摘要与禁用原因；清空搜索提供独立按钮。空监控列表提供 CTA 与三步前置条件；监控卡片可把仓库名写入任务搜索并跳到任务页签。
