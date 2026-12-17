@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, symlink, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { PrTowerService, extractLastAssistantText, makeUserMessage } from '../src/host/tower.js'
 import { createFakeEnv, emitAssistant, waitFor } from './helpers/fake-env.js'
@@ -3479,6 +3479,83 @@ test('manually retrying a failed conflict repair keeps conflict instructions and
     assert.ok(prompt.includes('不要创建新 PR'))
     assert.equal(env.agents.created.length, 1)
   } finally {
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('cleanup rejects linked worktree paths that resolve outside the managed root or redirect to another worktree', async () => {
+  const { env, service } = await setup()
+  const links = []
+  try {
+    await addWatch(service, env)
+    addPr(env, { number: 80, mergeCommitSha: 'c'.repeat(40) })
+    await service.pollAll()
+    const task = Object.values(service.store.snapshot().tasks).find(item => item.number === 80)
+    const worktreeRoot = service.worktreeRoot
+    const outside = path.join(env.root, 'outside-user-worktree')
+    const sibling = path.join(worktreeRoot, 'other-task-worktree')
+    await mkdir(worktreeRoot, { recursive: true })
+    await mkdir(outside)
+    await mkdir(sibling)
+    await mkdir(path.join(outside, 'nested'))
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const outsideLink = path.join(worktreeRoot, 'linked-outside')
+    const siblingLink = path.join(worktreeRoot, 'linked-sibling')
+    await symlink(outside, outsideLink, linkType)
+    links.push(outsideLink)
+    await symlink(sibling, siblingLink, linkType)
+    links.push(siblingLink)
+    await service.store.mutate(draft => {
+      const current = draft.tasks[task.id]
+      current.status = 'done'
+      current.phase = 'done'
+      current.fixPrUrl = 'https://github.com/kw-96/demo/pull/81'
+      current.fixPrState = 'merged'
+      current.fixPrMergedAt = '2026-12-17T02:00:00.000Z'
+      current.fixPrHeadSha = 'd'.repeat(40)
+      current.worktreePath = outsideLink
+    })
+    await service.kickCleanup()
+    let current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'skipped')
+    assert.equal(current.cleanupCode, 'unsafe-path')
+    assert.match(current.cleanupReason, /符号链接/)
+    assert.equal(env.git.cleanupCalls.length, 0, 'a link escaping the managed root never reaches Git cleanup')
+
+    // A link to another worktree inside the same managed root must not redirect deletion either.
+    await service.store.mutate(draft => {
+      const target = draft.tasks[task.id]
+      target.worktreePath = siblingLink
+      target.cleanupState = null
+      target.cleanupReason = null
+      target.cleanupCode = null
+      target.cleanupAt = null
+    })
+    await service.kickCleanup()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'skipped')
+    assert.equal(current.cleanupCode, 'unsafe-path')
+    assert.match(current.cleanupReason, /符号链接/)
+    assert.equal(env.git.cleanupCalls.length, 0)
+
+    // An intermediate link is caught by comparing the resolved target with the expected managed path.
+    await service.store.mutate(draft => {
+      const target = draft.tasks[task.id]
+      target.worktreePath = path.join(outsideLink, 'nested')
+      target.cleanupState = null
+      target.cleanupReason = null
+      target.cleanupCode = null
+      target.cleanupAt = null
+    })
+    await service.kickCleanup()
+    current = service.store.snapshot().tasks[task.id]
+    assert.equal(current.cleanupState, 'skipped')
+    assert.equal(current.cleanupCode, 'unsafe-path')
+    assert.match(current.cleanupReason, /解析后不在/)
+    assert.equal(env.git.cleanupCalls.length, 0)
+  } finally {
+    for (const link of links) await unlink(link).catch(() => {})
     await service.stop()
     await env.cleanup()
   }
