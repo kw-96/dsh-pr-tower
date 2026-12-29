@@ -5,11 +5,14 @@ import os from 'node:os'
 import path from 'node:path'
 
 class FakeWorkspace {
-  constructor(env, id, dir, title) {
+  constructor(env, id, dir, title, v3 = false) {
     this.env = env
     this.id = id
-    this.path = path.resolve(dir)
-    this.title = title || path.basename(this.path)
+    this.directory = path.resolve(dir)
+    this.title = title || path.basename(this.directory)
+    this.v3 = v3
+    if (v3) this.defaultEnvironmentId = `env-${id}`
+    else this.path = this.directory
     this.sessionIds = []
     this.attached = []
     this.detached = []
@@ -19,7 +22,7 @@ class FakeWorkspace {
     const saved = this.env.agents.sessions.get(sessionId)
     const session = saved ? saved.session : this.env.agents.get(sessionId)?.session
     if (!session) throw new Error(`attach: session ${sessionId} missing`)
-    if (session.header.cwd !== this.path) throw new Error(`attach: cwd ${session.header.cwd} does not resolve to ${this.path}`)
+    if (!this.v3 && session.header.cwd !== this.path) throw new Error(`attach: cwd ${session.header.cwd} does not resolve to ${this.path}`)
     this.sessionIds = [sessionId, ...this.sessionIds.filter(id => id !== sessionId)]
     this.attached.push(sessionId)
   }
@@ -31,17 +34,27 @@ class FakeWorkspace {
 }
 
 class FakeWorkspaceRegistry {
-  constructor(env) {
+  constructor(env, options = {}) {
     this.env = env
+    this.v3 = options.workspaceV3 === true
     this.byId = new Map()
     this.byPath = new Map()
     this.next = 1
+    if (this.v3) {
+      this.environments = {
+        mainDirectory: id => {
+          const workspace = [...this.byId.values()].find(item => item.defaultEnvironmentId === id)
+          if (!workspace) throw new Error(`unknown environment ${id}`)
+          return workspace.directory
+        },
+      }
+    }
   }
 
   async create(dir, title) {
     const key = path.resolve(dir)
     if (this.byPath.has(key)) return this.byPath.get(key)
-    const workspace = new FakeWorkspace(this.env, `ws-${this.next++}`, key, title)
+    const workspace = new FakeWorkspace(this.env, `ws-${this.next++}`, key, title, this.v3)
     this.byPath.set(key, workspace)
     this.byId.set(workspace.id, workspace)
     return workspace
@@ -223,7 +236,7 @@ class FakeGit {
 }
 
 /** @param {{ root?: string }} [options] */
-export async function createFakeEnv() {
+export async function createFakeEnv(options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'prtower-test-'))
   const stateDir = path.join(root, 'state')
   const repoDir = path.join(root, 'repo')
@@ -251,7 +264,7 @@ export async function createFakeEnv() {
   env.agents = new FakeAgents(env)
   env.gh = new FakeGh()
   env.git = new FakeGit()
-  env.workspaces = new FakeWorkspaceRegistry(env)
+  env.workspaces = new FakeWorkspaceRegistry(env, options)
   env.presets = {
     async resolve(id) {
       if (id === 'missing') throw new Error(`unknown agent preset ${id}`)

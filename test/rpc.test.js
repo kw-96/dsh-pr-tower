@@ -119,3 +119,16 @@ test('reports false without connection.fetch and has no side effects', () => {
   const ctx = { get: () => undefined, logger: { warn() {} } }
   assert.equal(registerPrTowerRpc(ctx, fakeService()), false)
 })
+
+test('workspaces RPC resolves the default environment when DSH 0.4 Workspace.path is absent', async () => {
+  const workspace = { id: 'w2', title: 'Env Demo', defaultEnvironmentId: 'env-x', sessionIds: ['s1', 's2'] }
+  const service = fakeService({
+    service: name => name === 'workspaceRegistry' ? { list: () => [workspace] } : undefined,
+    workspaceDirectory: item => item.defaultEnvironmentId === 'env-x' ? '/env-demo' : '',
+  })
+  const { ctx, routes } = fakeContext()
+  registerPrTowerRpc(ctx, service)
+  const route = routes.find(item => item.path === '/api/prtower/workspaces')
+  const result = await post(route, {})
+  assert.deepEqual(result.result.value, [{ id: 'w2', title: 'Env Demo', path: '/env-demo', status: 'ok', sessionCount: 2 }])
+})
