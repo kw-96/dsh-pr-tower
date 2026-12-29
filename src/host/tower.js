@@ -658,6 +658,27 @@ export class PrTowerService {
     return await registry.create(workspacePath)
   }
 
+  /**
+   * Resolve a workspace's default directory across DSH versions.
+   * DSH 0.4 removed Workspace.path; the default environment's main directory replaces it.
+   * @param {any} workspace
+   * @returns {string}
+   */
+  workspaceDirectory(workspace) {
+    if (!workspace) return ''
+    if (typeof workspace.path === 'string' && workspace.path) return workspace.path
+    const registry = this.service('workspaceRegistry')
+    const environments = registry && registry.environments
+    const id = workspace.defaultEnvironmentId
+    if (!id || !environments || typeof environments.mainDirectory !== 'function') return ''
+    try {
+      const directory = environments.mainDirectory(id)
+      return typeof directory === 'string' ? directory : ''
+    } catch {
+      return ''
+    }
+  }
+
   /** Resolve initial model options: explicit selection wins, otherwise DSH's deployment default applies. */
   resolveAgentOptions(settings) {
     const options = {}
@@ -751,6 +772,7 @@ export class PrTowerService {
     if (!task || task.status !== 'running') return null
     const settings = this.effectiveSettings(task, state.settings)
     const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
+    const workspacePath = this.workspaceDirectory(workspace) || task.workspacePath || ''
     const agents = this.service('agents')
     if (!agents || typeof agents.create !== 'function') throw new TowerError('DSH agents 服务不可用', 'PRTOWER_NO_AGENTS')
     // DSH 0.1.7–0.2.1-alpha.1 has no workingDirectory service: a Session's header.cwd is fixed.
@@ -760,7 +782,7 @@ export class PrTowerService {
     const workspaceKey = workspaceKeyFor(task)
     const existing = state.workspaceSessions?.[workspaceKey] || null
     const previousSequence = Number.isFinite(existing?.sequence) ? Number(existing.sequence) : 0
-    const workspaceTitle = workspace.title || existing?.workspaceTitle || path.basename(workspace.path || '') || String(task.repo || '').split('/').pop() || '工作区'
+    const workspaceTitle = workspace.title || existing?.workspaceTitle || path.basename(workspacePath || '') || String(task.repo || '').split('/').pop() || '工作区'
     const resolvedAgentOptions = this.resolveAgentOptions(settings)
     const presetName = settings.agentPreset || 'standard'
     const autoApprove = settings.autoApprove !== false
@@ -799,7 +821,7 @@ export class PrTowerService {
                 baseBranch: task.baseBranch || null,
               })
             : buildInitialPrompt(task, settings, {
-                workspacePath: workspace.path,
+                workspacePath,
                 sessionNumber: task.handoffCount + 1,
                 round: roundNumber,
                 reusedSession: true,
@@ -850,7 +872,7 @@ export class PrTowerService {
     const sequence = previousSequence + 1
     const sessionId = `prtower-${randomUUID()}`
     let title = this.sessionTitleFor(task, settings, workspaceTitle, sequence)
-    const sessionCwd = legacyWorktreeCwd ? (task.worktreePath || workspace.path) : workspace.path
+    const sessionCwd = legacyWorktreeCwd ? (task.worktreePath || workspacePath) : workspacePath
     const presets = this.service('agentPresets')
     let scope = null
     let preset = null
@@ -893,7 +915,7 @@ export class PrTowerService {
       }
       const prompt = kind === 'initial'
         ? buildInitialPrompt(task, settings, {
-            workspacePath: workspace.path,
+            workspacePath,
             sessionNumber: task.handoffCount + 1,
             round: 1,
             reusedSession: false,
@@ -935,7 +957,7 @@ export class PrTowerService {
           draft.workspaceSessions[workspaceKey] = {
             key: workspaceKey,
             workspaceId: workspace.id || current.workspaceId || '',
-            workspacePath: workspace.path || current.workspacePath || '',
+            workspacePath: workspacePath || current.workspacePath || '',
             workspaceTitle,
             sessionId,
             sequence,
@@ -990,9 +1012,10 @@ export class PrTowerService {
     const settings = state.settings
     this.syncCliCommands(settings)
     const workspace = await this.resolveWorkspace(task.workspaceId, task.workspacePath)
+    const workspacePath = this.workspaceDirectory(workspace) || task.workspacePath || ''
     let root
     try {
-      root = await this.git.topLevel(workspace.path)
+      root = await this.git.topLevel(workspacePath)
     } catch (error) {
       throw new TowerError(`工作区不是可用的 Git 仓库：${safeMessage(error, 500)}`, 'PRTOWER_NOT_GIT_REPO')
     }
@@ -1010,7 +1033,7 @@ export class PrTowerService {
       const current = draft.tasks[taskId]
       if (!current) return
       current.workspaceId = workspace.id || current.workspaceId
-      current.workspacePath = workspace.path || current.workspacePath
+      current.workspacePath = workspacePath || current.workspacePath
       current.gitRoot = root
       current.worktreePath = result.path || task.worktreePath
       current.fixBranch = result.branch === undefined ? task.fixBranch : result.branch
@@ -2292,7 +2315,8 @@ export class PrTowerService {
     if (typeof input.workspaceId === 'string' && input.workspaceId.trim()) {
       workspace = registry.get(input.workspaceId.trim())
       if (!workspace) throw new TowerError('所选 DSH 工作区不存在', 'PRTOWER_WORKSPACE_MISSING')
-      candidatePath = workspace.path
+      candidatePath = this.workspaceDirectory(workspace)
+      if (!candidatePath) throw new TowerError('所选 DSH 工作区没有可用的主目录', 'PRTOWER_WORKSPACE_INVALID')
     } else {
       const value = input.workspacePath
       if (typeof value !== 'string' || !path.isAbsolute(value)) {
@@ -2311,14 +2335,15 @@ export class PrTowerService {
       throw new TowerError(`所选目录不是可用的 Git 仓库：${safeMessage(error, 400)}`, 'PRTOWER_NOT_GIT_REPO')
     }
     if (!workspace) workspace = await registry.create(candidatePath)
+    const workspacePath = this.workspaceDirectory(workspace) || candidatePath
     const branch = typeof input.branch === 'string' ? input.branch.trim() : ''
     const at = nowIso(this.now())
     const watch = {
       id: newId('watch'),
       repo,
       workspaceId: workspace.id || '',
-      workspacePath: workspace.path,
-      workspaceTitle: workspace.title || path.basename(workspace.path),
+      workspacePath,
+      workspaceTitle: workspace.title || path.basename(workspacePath),
       branch,
       enabled: true,
       since: at,

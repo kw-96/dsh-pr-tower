@@ -6,7 +6,7 @@ import { PrTowerService, extractLastAssistantText, makeUserMessage } from '../sr
 import { createFakeEnv, emitAssistant, waitFor } from './helpers/fake-env.js'
 
 async function setup(options = {}) {
-  const env = await createFakeEnv()
+  const env = await createFakeEnv(options)
   const service = new PrTowerService(env.ctx, {
     stateDir: env.stateDir, github: env.gh, git: env.git, now: env.now, manualLoop: true, ...options,
   })
@@ -3757,6 +3757,36 @@ test('cleanup rejects linked worktree paths that resolve outside the managed roo
     assert.equal(env.git.cleanupCalls.length, 0)
   } finally {
     for (const link of links) await unlink(link).catch(() => {})
+    await service.stop()
+    await env.cleanup()
+  }
+})
+
+test('DSH 0.4 workspace environments without Workspace.path resolve directories for watches and Sessions', async () => {
+  const { env, service } = await setup({ workspaceV3: true })
+  try {
+    const watch = await addWatch(service, env)
+    const workspace = env.workspaces.list()[0]
+    assert.equal(Object.prototype.hasOwnProperty.call(workspace, 'path'), false, 'DSH 0.4 Workspace has no path property')
+    assert.equal(workspace.defaultEnvironmentId, 'env-ws-1')
+    assert.equal(service.workspaceDirectory(workspace), env.repoDir)
+    assert.equal(watch.workspacePath, env.repoDir)
+    assert.equal(watch.workspaceTitle, path.basename(env.repoDir))
+
+    addPr(env, { number: 480, title: 'DSH 0.4 workspace environment', mergeCommitSha: 'a'.repeat(40) })
+    await service.pollAll()
+    const task = await startTask(service, env)
+    assert.equal(task.workspacePath, env.repoDir)
+    assert.equal(env.agents.created[0].meta.cwd, env.repoDir)
+    assert.ok(workspace.attached.includes(task.currentSessionId), 'modern sessions attach to the workspace')
+    const record = service.store.snapshot().workspaceSessions[`id:${workspace.id}`]
+    assert.equal(record.workspacePath, env.repoDir)
+    assert.equal(record.title, `PR 防护塔 · ${path.basename(env.repoDir)} · 会话 1`)
+
+    const watchById = await service.addWatch({ repo: 'kw-96/other', workspaceId: workspace.id })
+    assert.equal(watchById.workspacePath, env.repoDir)
+    assert.equal(watchById.workspaceTitle, workspace.title)
+  } finally {
     await service.stop()
     await env.cleanup()
   }

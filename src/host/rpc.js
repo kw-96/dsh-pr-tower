@@ -29,13 +29,18 @@ export function registerPrTowerRpc(ctx, service) {
     workspaces: async () => {
       const registry = service.service('workspaceRegistry')
       if (!registry || typeof registry.list !== 'function') return []
-      return registry.list().map(workspace => ({
-        id: workspace.id,
-        title: workspace.title || workspace.path,
-        path: workspace.path,
-        status: 'ok',
-        sessionCount: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0,
-      }))
+      return registry.list().map(workspace => {
+        const workspacePath = typeof service.workspaceDirectory === 'function'
+          ? service.workspaceDirectory(workspace)
+          : (typeof workspace.path === 'string' ? workspace.path : '')
+        return {
+          id: workspace.id,
+          title: workspace.title || workspacePath,
+          path: workspacePath,
+          status: 'ok',
+          sessionCount: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0,
+        }
+      })
     },
     saveSettings: async (payload) => {
       const patch = payload && typeof payload.patch === 'object' && payload.patch !== null ? payload.patch : payload
